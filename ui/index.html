@@ -1,0 +1,872 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>ImageSet</title>
+<style>
+  :root {
+    --bg: #0c0d11; --bg-elev-1: #16171e; --bg-elev-2: #1c1e28; --bg-elev-3: #23252f;
+    --border: #2b2d3a; --border-hover: #3d4056;
+    --text: #f0f1f6; --text-dim: #9a9db0; --text-faint: #6c6f80;
+    --accent-1: #6d5efc; --accent-2: #a78bfa;
+    --accent-grad: linear-gradient(135deg, var(--accent-1), var(--accent-2));
+    --create-grad: linear-gradient(135deg, #f97316, #fb923c);
+    --play-grad: linear-gradient(135deg, #16a34a, #4ade80);
+    --stop-grad: linear-gradient(135deg, #dc2626, #ef4444);
+    --resume-grad: linear-gradient(135deg, #2563eb, #60a5fa);
+    --ok: #34d399; --warn: #fbbf24; --bad: #f87171;
+    --shadow-card: 0 1px 2px rgba(0,0,0,0.4), 0 10px 28px -12px rgba(0,0,0,0.55);
+    --shadow-btn: 0 4px 16px -4px rgba(109,94,252,0.55);
+    --radius-sm: 8px; --radius-md: 12px; --radius-lg: 16px;
+    --ease: cubic-bezier(.3,0,.2,1);
+    --thumb: 170px;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif; font-size: 14px;
+         background: var(--bg);
+         background-image: radial-gradient(circle at 12% -10%, rgba(109,94,252,0.12), transparent 45%),
+                           radial-gradient(circle at 100% 0%, rgba(167,139,250,0.07), transparent 40%);
+         background-attachment: fixed; color: var(--text); overflow: hidden; }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-thumb { background: var(--bg-elev-3); border-radius: 8px; border: 2px solid var(--bg); }
+  ::-webkit-scrollbar-thumb:hover { background: var(--border-hover); }
+  svg.ic { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round;
+           stroke-linejoin: round; flex: 0 0 auto; }
+
+  .app { display: grid; grid-template-columns: 250px minmax(560px, 1.3fr) minmax(340px, 1fr); height: 100vh; gap: 14px; padding: 14px; }
+  .col { min-height: 0; display: flex; flex-direction: column; background: var(--bg-elev-1); border: 1px solid var(--border);
+         border-radius: var(--radius-lg); box-shadow: var(--shadow-card); overflow: hidden; }
+
+  /* ---- buttons */
+  button { font-family: inherit; }
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 9px 16px; border: none;
+         border-radius: var(--radius-sm); background: var(--accent-grad); color: #fff; font-size: 13px; font-weight: 600;
+         cursor: pointer; box-shadow: var(--shadow-btn); white-space: nowrap;
+         transition: transform .15s var(--ease), box-shadow .15s var(--ease), filter .15s var(--ease); }
+  .btn:hover:not(:disabled) { transform: translateY(-1px); filter: brightness(1.08); }
+  .btn:active:not(:disabled) { transform: none; filter: brightness(.96); }
+  .btn:disabled { background: var(--bg-elev-3); color: var(--text-faint); cursor: not-allowed; box-shadow: none; }
+  .btn.ghost { background: var(--bg-elev-2); color: var(--text); box-shadow: none; border: 1px solid var(--border); }
+  .btn.ghost:hover:not(:disabled) { border-color: var(--border-hover); background: var(--bg-elev-3); filter: none; }
+  .btn.create { background: var(--create-grad); box-shadow: 0 4px 16px -4px rgba(249,115,22,.55); }
+  .btn.stop { background: var(--stop-grad); box-shadow: 0 4px 16px -4px rgba(220,38,38,.55); }
+  .btn.resume { background: var(--resume-grad); box-shadow: 0 4px 16px -4px rgba(37,99,235,.55); }
+  .btn.sm { padding: 6px 11px; font-size: 12px; }
+  .btn.create:disabled, .btn.stop:disabled, .btn.resume:disabled { background: var(--bg-elev-3); box-shadow: none; }
+  .btn.danger:hover:not(:disabled) { border-color: var(--bad); color: var(--bad); }
+  .ibtn { width: 28px; height: 28px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+          border: none; border-radius: 7px; background: transparent; color: var(--text-faint); cursor: pointer;
+          transition: background .15s var(--ease), color .15s var(--ease); }
+  .ibtn:hover { background: var(--bg-elev-3); color: var(--text); }
+  .ibtn.danger:hover { color: var(--bad); }
+  .ibtn:disabled { opacity: .3; cursor: default; }
+
+  input[type=text], textarea, select {
+    width: 100%; background: var(--bg-elev-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: var(--radius-sm); padding: 9px 12px; font-size: 13.5px; font-family: inherit;
+    transition: border-color .15s var(--ease), box-shadow .15s var(--ease); }
+  textarea { resize: vertical; line-height: 1.45; }
+  input:focus, textarea:focus, select:focus { outline: none; border-color: var(--accent-1); box-shadow: 0 0 0 3px rgba(109,94,252,.22); }
+  input[type=checkbox] { accent-color: var(--accent-1); width: 16px; height: 16px; cursor: pointer; margin: 0; }
+  input[type=range] { accent-color: var(--accent-1); cursor: pointer; }
+  label.lbl { display: block; font-size: 12px; font-weight: 700; color: var(--accent-2); text-transform: uppercase;
+              letter-spacing: .6px; margin-bottom: 7px; }
+  .hint { font-size: 12px; color: var(--text-faint); line-height: 1.5; }
+
+  /* ---- sidebar */
+  .brand { display: flex; align-items: center; gap: 10px; padding: 16px 16px 12px; }
+  .brand .logo { width: 30px; height: 30px; border-radius: 9px; background: var(--accent-grad); display: grid; place-items: center;
+                 box-shadow: var(--shadow-btn); }
+  .brand .logo svg { width: 17px; height: 17px; stroke: #fff; }
+  .brand b { font-size: 16px; letter-spacing: -.2px; }
+  .side-title { display: flex; align-items: center; justify-content: space-between; padding: 8px 16px 6px;
+                font-size: 11.5px; font-weight: 700; color: var(--text-faint); text-transform: uppercase; letter-spacing: .7px; }
+  .set-list { flex: 1; overflow-y: auto; padding: 4px 10px; }
+  .set-item { display: flex; align-items: center; gap: 6px; padding: 9px 10px; border-radius: 10px; cursor: pointer;
+              border: 1px solid transparent; margin-bottom: 3px; transition: background .15s var(--ease); }
+  .set-item:hover { background: var(--bg-elev-2); }
+  .set-item.active { background: rgba(109,94,252,.14); border-color: rgba(109,94,252,.4); }
+  .set-item .nm { flex: 1; min-width: 0; }
+  .set-item .nm b { display: block; font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .set-item .nm span { font-size: 11.5px; color: var(--text-faint); }
+  .set-item .acts { display: none; }
+  .set-item:hover .acts { display: flex; }
+  .side-foot { padding: 12px; border-top: 1px solid var(--border); display: grid; gap: 8px; }
+  .pill { display: flex; align-items: center; gap: 8px; padding: 8px 11px; border-radius: 10px; background: var(--bg-elev-2);
+          border: 1px solid var(--border); font-size: 12px; color: var(--text-dim); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-faint); flex: 0 0 auto; }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .dot.bad { background: var(--bad); box-shadow: 0 0 8px var(--bad); }
+  .dot.busy { background: var(--warn); box-shadow: 0 0 8px var(--warn); animation: pulse 1.2s infinite; }
+  @keyframes pulse { 50% { opacity: .35; } }
+
+  /* ---- center */
+  .c-head { padding: 16px 20px 0; }
+  .c-title { display: flex; align-items: center; gap: 10px; }
+  .c-title h1 { margin: 0; font-size: 20px; letter-spacing: -.3px; font-weight: 700; flex: 1; min-width: 0;
+                overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tabs { display: flex; gap: 6px; margin: 14px 0 0; background: var(--bg); border: 1px solid var(--border);
+          border-radius: var(--radius-md); padding: 5px; width: fit-content; }
+  .tab { padding: 7px 18px; border: none; background: transparent; color: var(--text-dim); border-radius: 9px;
+         font-size: 13px; font-weight: 600; cursor: pointer; transition: all .18s var(--ease); }
+  .tab:hover:not(.active) { color: var(--text); background: rgba(255,255,255,.04); }
+  .tab.active { background: var(--accent-grad); color: #fff; box-shadow: var(--shadow-btn); }
+  .c-body { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px; }
+  .c-foot { border-top: 1px solid var(--border); padding: 12px 20px; display: grid; gap: 10px; background: var(--bg-elev-1); }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; }
+  .toolbar .sp { flex: 1; }
+
+  .empty { display: grid; place-items: center; text-align: center; color: var(--text-faint); padding: 50px 20px; gap: 10px; }
+  .empty .big { font-size: 15px; color: var(--text-dim); font-weight: 600; }
+
+  .obj { display: grid; grid-template-columns: 22px 54px 1fr; gap: 12px; align-items: start; padding: 12px;
+         background: var(--bg-elev-2); border: 1px solid var(--border); border-radius: var(--radius-md); margin-bottom: 10px;
+         transition: border-color .15s var(--ease); }
+  .obj:hover { border-color: var(--border-hover); }
+  .obj.running { border-color: var(--warn); box-shadow: 0 0 0 1px rgba(251,191,36,.25); }
+  .obj.waiting { border-color: rgba(96,165,250,.55); }
+  .obj .chk { padding-top: 8px; }
+  .obj .th { width: 54px; height: 54px; border-radius: 9px; background: var(--bg); border: 1px solid var(--border); overflow: hidden;
+             display: grid; place-items: center; color: var(--text-faint); cursor: pointer; }
+  .obj .th img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .obj .mid { min-width: 0; display: grid; gap: 7px; }
+  .obj .mid input { font-weight: 600; padding: 7px 10px; }
+  .obj .mid textarea { min-height: 58px; font-size: 13px; padding: 8px 10px; }
+  .obj .head { display: flex; align-items: center; gap: 8px; }
+  .obj .head input { flex: 1; min-width: 0; }
+  .obj .side { display: flex; align-items: center; gap: 6px; }
+  .obj .side .row { display: flex; gap: 2px; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+  .badge.n { background: rgba(109,94,252,.18); color: var(--accent-2); }
+  .badge.run { background: rgba(251,191,36,.16); color: var(--warn); }
+  .badge.wait { background: rgba(96,165,250,.16); color: #60a5fa; }
+
+  .card { background: var(--bg-elev-2); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 16px; margin-bottom: 14px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .chip { padding: 5px 11px; font-size: 12px; border-radius: 14px; background: var(--bg); border: 1px solid var(--border);
+          color: var(--text-dim); cursor: pointer; transition: all .15s var(--ease); }
+  .chip:hover { border-color: var(--accent-1); color: var(--text); }
+  .chip.on { background: rgba(109,94,252,.2); border-color: var(--accent-1); color: #fff; }
+  .refbox { display: flex; gap: 16px; align-items: flex-start; }
+  .refimg { width: 170px; height: 170px; flex: 0 0 auto; border-radius: var(--radius-md); background: var(--bg); border: 1px dashed var(--border-hover);
+            display: grid; place-items: center; color: var(--text-faint); font-size: 12px; text-align: center; overflow: hidden; padding: 6px; }
+  .refimg img { width: 100%; height: 100%; object-fit: contain; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .switch { display: flex; align-items: center; gap: 9px; font-size: 13px; color: var(--text-dim); cursor: pointer; }
+
+  .runrow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .runrow .sp { flex: 1; }
+  .status { font-size: 12.5px; color: var(--text-dim); min-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .status .prog { color: var(--accent-2); font-weight: 600; margin-right: 8px; }
+  .bar { height: 5px; border-radius: 5px; background: var(--bg-elev-3); overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0; background: var(--accent-grad); transition: width .3s var(--ease); }
+  .bar.indet i { width: 35%; animation: slide 1.3s infinite ease-in-out; }
+  @keyframes slide { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+
+  /* ---- gallery */
+  .g-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px 10px; }
+  .g-head h2 { margin: 0; font-size: 14px; font-weight: 700; flex: 1; }
+  .g-head select { width: 150px; padding: 6px 9px; font-size: 12px; }
+  .g-head input[type=range] { width: 90px; }
+  .g-body { flex: 1; overflow-y: auto; padding: 4px 16px 16px; }
+  .g-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--thumb), 1fr)); gap: 12px; }
+  .g-item { position: relative; border-radius: var(--radius-md); overflow: hidden; background: var(--bg-elev-2); border: 1px solid var(--border);
+            cursor: pointer; aspect-ratio: 1; transition: transform .15s var(--ease), border-color .15s var(--ease), box-shadow .15s var(--ease); }
+  .g-item:hover { transform: translateY(-2px); border-color: var(--accent-1); box-shadow: var(--shadow-card); }
+  .g-item img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .g-item .cap { position: absolute; left: 0; right: 0; bottom: 0; padding: 18px 8px 6px; font-size: 11.5px; font-weight: 600;
+                 background: linear-gradient(transparent, rgba(0,0,0,.78)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* ---- modal / toast / menu */
+  .overlay { position: fixed; inset: 0; background: rgba(4,5,8,.72); backdrop-filter: blur(3px); z-index: 100; display: grid; place-items: center; padding: 24px; }
+  .modal { width: min(560px, 100%); max-height: 100%; display: flex; flex-direction: column; background: var(--bg-elev-1); border: 1px solid var(--border-hover);
+           border-radius: var(--radius-lg); box-shadow: 0 24px 60px -12px rgba(0,0,0,.7); }
+  .modal.wide { width: min(880px, 100%); }
+  .modal header { padding: 18px 22px 8px; font-size: 16px; font-weight: 700; display: flex; align-items: center; }
+  .modal header span { flex: 1; }
+  .modal .mbody { padding: 8px 22px 16px; overflow-y: auto; font-size: 13.5px; color: var(--text-dim); line-height: 1.55; white-space: pre-wrap; }
+  .modal .mbody.free { white-space: normal; }
+  .modal footer { padding: 12px 22px 18px; display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+  .imp-row { display: grid; grid-template-columns: 30px 200px 1fr 30px; gap: 8px; align-items: start; margin-bottom: 7px; }
+  .imp-row .no { padding-top: 9px; color: var(--text-faint); font-size: 12px; text-align: right; }
+  .imp-row textarea { min-height: 38px; height: 38px; padding: 8px 10px; font-size: 12.5px; }
+  .imp-row input { padding: 8px 10px; font-size: 12.5px; font-weight: 600; }
+  .imp-row.dup input { border-color: var(--warn); }
+  .toasts { position: fixed; right: 18px; bottom: 18px; display: grid; gap: 8px; z-index: 200; }
+  .toast { max-width: 380px; padding: 11px 15px; border-radius: var(--radius-md); background: var(--bg-elev-3); border: 1px solid var(--border-hover);
+           box-shadow: var(--shadow-card); font-size: 13px; animation: tin .25s var(--ease); }
+  .toast.error { border-color: var(--bad); }
+  .toast.ok { border-color: var(--ok); }
+  @keyframes tin { from { transform: translateY(10px); opacity: 0; } }
+  .menu { position: fixed; z-index: 150; min-width: 210px; padding: 5px; background: var(--bg-elev-2); border: 1px solid var(--border-hover);
+          border-radius: var(--radius-md); box-shadow: 0 16px 40px -8px rgba(0,0,0,.7); }
+  .menu button { display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 11px; border: none; background: transparent; color: var(--text);
+                 font-size: 13px; border-radius: 7px; cursor: pointer; text-align: left; }
+  .menu button:hover { background: var(--accent-grad); }
+  .menu hr { border: none; border-top: 1px solid var(--border); margin: 4px 0; }
+  .lightbox { position: fixed; inset: 0; z-index: 120; background: rgba(4,5,8,.94); display: flex; flex-direction: column; }
+  .lb-top { display: flex; align-items: center; gap: 8px; padding: 12px 16px; flex-wrap: wrap; }
+  .lb-top .ttl { flex: 1; min-width: 160px; font-weight: 600; }
+  .lb-top .ttl small { display: block; color: var(--text-faint); font-weight: 400; font-size: 12px; }
+  .lb-stage { flex: 1; overflow: hidden; position: relative; cursor: grab; }
+  .lb-stage img { position: absolute; left: 0; top: 0; transform-origin: 0 0; user-select: none; -webkit-user-drag: none; max-width: none; }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- ============ sets -->
+  <aside class="col">
+    <div class="brand"><div class="logo" id="logo"></div><b>ImageSet</b></div>
+    <div class="side-title"><span>Bộ ảnh (Set)</span><button class="ibtn" id="btnNewSet" title="Set mới"></button></div>
+    <div class="set-list" id="setList"></div>
+    <div class="side-foot">
+      <div class="pill"><span class="dot" id="gDot"></span><span id="gText" style="flex:1">Gemini…</span></div>
+      <button class="btn ghost sm" id="btnGemini"></button>
+      <div style="display:flex;gap:8px">
+        <button class="btn ghost sm" id="btnOutDir" style="flex:1"></button>
+        <button class="btn ghost sm" id="btnSettings" style="flex:1"></button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ============ editor -->
+  <main class="col" id="center">
+    <div class="empty" id="noSet" style="flex:1">
+      <div class="big">Chưa có set nào</div>
+      <div>Bấm dấu + ở cột trái để tạo set đầu tiên, ví dụ “Spell Card – The Last Tree”.</div>
+    </div>
+    <div id="editor" style="display:none;flex:1;min-height:0;flex-direction:column">
+      <div class="c-head">
+        <div class="c-title"><h1 id="setTitle"></h1>
+          <button class="btn ghost sm" id="btnOpenSet"></button></div>
+        <div class="tabs">
+          <button class="tab active" data-tab="objects">Objects</button>
+          <button class="tab" data-tab="style">Phong cách chung</button>
+        </div>
+      </div>
+      <div class="c-body" id="tabObjects"></div>
+      <div class="c-body" id="tabStyle" style="display:none"></div>
+      <div class="c-foot">
+        <div class="runrow">
+          <button class="btn create" id="btnGen"></button>
+          <button class="btn stop" id="btnStop"></button>
+          <button class="btn resume" id="btnResume" style="display:none"></button>
+          <span class="sp"></span>
+          <span class="hint" id="tickInfo"></span>
+        </div>
+        <div class="bar" id="bar"><i></i></div>
+        <div class="status" id="status"></div>
+      </div>
+    </div>
+  </main>
+
+  <!-- ============ gallery -->
+  <section class="col">
+    <div class="g-head">
+      <h2>Ảnh đã tạo <span class="hint" id="gCount"></span></h2>
+      <select id="gFilter"></select>
+      <input type="range" id="gSize" min="100" max="360" step="10" title="Cỡ ảnh">
+    </div>
+    <div class="g-body" id="gBody"></div>
+  </section>
+</div>
+<div class="toasts" id="toasts"></div>
+
+<script>
+"use strict";
+/* ------------------------------------------------------------------ helpers */
+const ICONS = {
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  trash: '<path d="M3 6h18M19 6l-1 14H6L5 6M10 11v6M14 11v6M9 6V4h6v2"/>',
+  edit: '<path d="M12 20h9M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4z"/>',
+  up: '<path d="M18 15l-6-6-6 6"/>', down: '<path d="M6 9l6 6 6-6"/>',
+  folder: '<path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2z"/>',
+  upload: '<path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M17 8l-5-5-5 5M12 3v12"/>',
+  download: '<path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M7 10l5 5 5-5M12 15V3"/>',
+  play: '<path d="M6 4l14 8-14 8z"/>', stop: '<rect x="6" y="6" width="12" height="12" rx="1"/>',
+  sliders: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
+  eye: '<path d="M2 12s4-8 10-8 10 8 10 8-4 8-10 8S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+  copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/>',
+  x: '<path d="M18 6L6 18M6 6l12 12"/>', check: '<path d="M20 6L9 17l-5-5"/>',
+  spark: '<path d="M12 3l1.9 5.6L20 10l-6.1 1.4L12 17l-1.9-5.6L4 10l6.1-1.4zM19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/>',
+  image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/>',
+  refresh: '<path d="M23 4v6h-6M1 20v-6h6M3.5 9a9 9 0 0114.9-3.4L23 10M1 14l4.6 4.4A9 9 0 0020.5 15"/>',
+  pin: '<path d="M12 17v5M9 10.8a2 2 0 01-1.1 1.8l-1.8.9A2 2 0 005 15.2V16a1 1 0 001 1h12a1 1 0 001-1v-.8a2 2 0 00-1.1-1.8l-1.8-.9a2 2 0 01-1.1-1.8V7a1 1 0 011-1 2 2 0 000-4H8a2 2 0 000 4 1 1 0 011 1z"/>',
+  globe: '<circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15 15 0 010 20M12 2a15 15 0 000 20"/>',
+  clip: '<rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 012 2v14a2 2 0 01-2 2H6a2 2 0 01-2-2V6a2 2 0 012-2h2"/>',
+};
+function ic(name) {
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('class', 'ic');
+  s.innerHTML = ICONS[name] || '';
+  return s;
+}
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === false || v == null) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'style') el.style.cssText = v;
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'value') el.value = v;
+    else if (k === 'checked') el.checked = !!v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid == null || kid === false) continue;
+    el.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+const $ = id => document.getElementById(id);
+const api = () => window.pywebview.api;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; }
+function withIcon(name, text) { return [ic(name), text ? h('span', null, text) : null]; }
+function setBtn(btn, icon, text) { btn.replaceChildren(...withIcon(icon, text)); }
+window.addEventListener('error', e => { try { api().js_error(String(e.message) + ' @' + e.lineno); } catch (_) {} });
+window.addEventListener('unhandledrejection', e => { try { api().js_error('promise: ' + String(e.reason)); } catch (_) {} });
+
+function toast(msg, kind) {
+  const t = h('div', { class: 'toast ' + (kind || '') }, msg);
+  $('toasts').append(t);
+  setTimeout(() => t.remove(), kind === 'error' ? 7000 : 3800);
+}
+
+/* modal helper: returns a promise resolved with button id (or null) */
+function modal({ title, body, buttons, wide, free, node }) {
+  return new Promise(resolve => {
+    const close = v => { ov.remove(); document.removeEventListener('keydown', onKey); resolve(v); };
+    const onKey = e => { if (e.key === 'Escape') close(null); };
+    const foot = h('footer', null, (buttons || [{ id: 'ok', text: 'OK' }]).map(b =>
+      h('button', { class: 'btn ' + (b.cls || ''), onclick: () => close(b.id) }, b.text)));
+    const ov = h('div', { class: 'overlay', onmousedown: e => { if (e.target === ov) close(null); } },
+      h('div', { class: 'modal' + (wide ? ' wide' : '') },
+        h('header', null, h('span', null, title)),
+        node ? h('div', { class: 'mbody free' }, node) : h('div', { class: 'mbody' + (free ? ' free' : '') }, body || ''),
+        foot));
+    document.addEventListener('keydown', onKey);
+    document.body.append(ov);
+    const first = ov.querySelector('input,textarea'); if (first) first.focus();
+    ov._close = close;
+  });
+}
+async function confirmBox(title, body, okText, danger) {
+  return (await modal({ title, body, buttons: [{ id: null, text: 'Huỷ', cls: 'ghost' },
+    { id: 'ok', text: okText || 'Đồng ý', cls: danger ? 'stop' : '' }] })) === 'ok';
+}
+async function askText(title, label, value) {
+  const inp = h('input', { type: 'text', value: value || '' });
+  let done;
+  const node = h('div', null, h('label', { class: 'lbl' }, label), inp);
+  const p = modal({ title, node, buttons: [{ id: null, text: 'Huỷ', cls: 'ghost' }, { id: 'ok', text: 'OK' }] });
+  inp.addEventListener('keydown', e => { if (e.key === 'Enter') document.querySelector('.modal footer .btn:last-child').click(); });
+  setTimeout(() => { inp.focus(); inp.select(); }, 30);
+  const r = await p;
+  return r === 'ok' ? inp.value.trim() : null;
+}
+function ctxMenu(x, y, items) {
+  document.querySelectorAll('.menu').forEach(m => m.remove());
+  const m = h('div', { class: 'menu' }, items.map(it => it === '-' ? h('hr') :
+    h('button', { onclick: () => { m.remove(); it.run(); } }, ic(it.icon), it.text)));
+  document.body.append(m);
+  const r = m.getBoundingClientRect();
+  m.style.left = Math.min(x, innerWidth - r.width - 8) + 'px';
+  m.style.top = Math.min(y, innerHeight - r.height - 8) + 'px';
+  setTimeout(() => document.addEventListener('mousedown', function f(e) {
+    if (!m.contains(e.target)) { m.remove(); document.removeEventListener('mousedown', f); }
+  }), 0);
+}
+
+/* ------------------------------------------------------------------- state */
+const S = {
+  sets: [], cur: null, curId: '', settings: {}, boot: null, tab: 'objects',
+  ticked: {},            // setId -> Set(objId)
+  st: { events: [] }, rev: -1, filter: '', busy: false, thumbObs: null,
+};
+const STYLE_PRESETS = [
+  'Hand-painted fantasy illustration, rich saturated colours, soft painterly brushwork, dramatic rim lighting, ornate detail',
+  'Flat vector game icon, bold clean outlines, limited 5-colour palette, subtle gradient shading, centred on a plain background',
+  'Pixel art, 64x64 sprite look, limited 16-colour palette, crisp pixels, no anti-aliasing, dark outline',
+  'Dark fantasy ink and watercolour, rough sketchy linework, muted earthy palette with one glowing accent colour',
+  'Stylised 3D render, clay-like soft materials, studio lighting, shallow depth of field, pastel colours',
+  'Anime cel-shaded illustration, crisp line art, vibrant colours, clean flat shading',
+  'Photorealistic, cinematic lighting, 85mm lens, high detail, natural colour grading',
+];
+const RATIO_LABEL = { '1:1': '1:1', '16:9': '16:9', '9:16': '9:16', '4:3': '4:3', '3:4': '3:4', '3:2': '3:2', '2:3': '2:3', '21:9': '21:9' };
+const tickSet = () => (S.ticked[S.curId] ||= new Set());
+
+async function reloadSets(select) {
+  S.sets = await api().list_sets();
+  if (select) S.curId = select;
+  if (!S.sets.find(s => s.id === S.curId)) S.curId = S.sets[0]?.id || '';
+  renderSets();
+  await loadCur();
+}
+async function loadCur() {
+  S.cur = S.curId ? await api().get_set(S.curId) : null;
+  $('noSet').style.display = S.cur ? 'none' : 'grid';
+  $('editor').style.display = S.cur ? 'flex' : 'none';
+  if (!S.cur) { renderGallery(); return; }
+  $('setTitle').textContent = S.cur.name;
+  renderObjects(); renderStyle(); renderFilter(); renderGallery(); updateRunUi();
+}
+
+/* -------------------------------------------------------------- sets column */
+function renderSets() {
+  const box = $('setList'); box.replaceChildren();
+  if (!S.sets.length) box.append(h('div', { class: 'hint', style: 'padding:14px 10px' }, 'Chưa có set. Bấm + để tạo.'));
+  for (const s of S.sets) {
+    box.append(h('div', { class: 'set-item' + (s.id === S.curId ? ' active' : ''),
+      onclick: async () => { S.curId = s.id; api().set_last_set(s.id); S.filter = ''; renderSets(); await loadCur(); } },
+      h('div', { class: 'nm' }, h('b', null, s.name), h('span', null, `${s.count} object · ${s.images} ảnh`)),
+      h('div', { class: 'acts' },
+        h('button', { class: 'ibtn', title: 'Đổi tên', onclick: e => { e.stopPropagation(); renameSet(s); } }, ic('edit')),
+        h('button', { class: 'ibtn danger', title: 'Xoá set', onclick: e => { e.stopPropagation(); deleteSet(s); } }, ic('trash')))));
+  }
+}
+async function newSet() {
+  const name = await askText('Set mới', 'Tên set (ví dụ: Spell Card – The Last Tree)');
+  if (!name) return;
+  const r = await api().create_set(name);
+  if (!r.ok) return toast(r.error, 'error');
+  await reloadSets(r.id);
+  setTab('style'); toast('Đã tạo set. Điền phong cách chung trước, rồi thêm object.', 'ok');
+}
+async function renameSet(s) {
+  const name = await askText('Đổi tên set', 'Tên mới', s.name);
+  if (!name || name === s.name) return;
+  const r = await api().update_set(s.id, { name });
+  if (r.ok === false || r.error) return toast(r.error || 'Không đổi được tên.', 'error');
+  await reloadSets();
+}
+async function deleteSet(s) {
+  if (!await confirmBox('Xoá set', `Xoá set “${s.name}” cùng danh sách object và prompt?\nẢnh đã tạo trên đĩa KHÔNG bị xoá.`, 'Xoá', true)) return;
+  await api().delete_set(s.id);
+  delete S.ticked[s.id];
+  await reloadSets();
+}
+
+/* ----------------------------------------------------------- objects tab */
+function objStatusOf(id) {
+  const st = S.st;
+  if (st.running && st.running[0] === S.curId && st.running[1] === id) return 'run';
+  if ((st.waiting || []).some(k => k[0] === S.curId && k[1] === id)) return 'wait';
+  return '';
+}
+function renderObjects() {
+  const box = $('tabObjects'); box.replaceChildren();
+  const objs = S.cur.objects; const tk = tickSet();
+  box.append(h('div', { class: 'toolbar' },
+    h('button', { class: 'btn sm', onclick: addObject }, ...withIcon('plus', 'Object')),
+    h('button', { class: 'btn ghost sm', onclick: openImport }, ...withIcon('upload', 'Import file prompt')),
+    h('button', { class: 'btn ghost sm', onclick: exportPrompts, disabled: !objs.length }, ...withIcon('download', 'Export')),
+    h('span', { class: 'sp' }),
+    h('button', { class: 'btn ghost sm', onclick: () => { objs.forEach(o => tk.add(o.id)); renderObjects(); updateRunUi(); } }, 'Chọn hết'),
+    h('button', { class: 'btn ghost sm', onclick: () => { tk.clear(); renderObjects(); updateRunUi(); } }, 'Bỏ chọn'),
+    h('button', { class: 'btn ghost sm danger', disabled: !tk.size, onclick: deleteTicked }, ...withIcon('trash', 'Xoá đã chọn'))));
+  if (!objs.length) {
+    box.append(h('div', { class: 'empty' },
+      h('div', { class: 'big' }, 'Set này chưa có object nào'),
+      h('div', null, 'Thêm từng object bằng nút “+ Object”, hoặc “Import file prompt” để nạp hàng loạt từ file .txt'),
+      h('div', { class: 'hint' }, 'Ví dụ dòng trong file:  Fire Spell: a swirling orb of flame in a stone frame')));
+    return;
+  }
+  objs.forEach((o, i) => box.append(objRow(o, i, objs.length)));
+  lazyThumbs(box);
+}
+function objRow(o, i, n) {
+  const tk = tickSet();
+  const save = debounce(async () => {
+    const name = nameIn.value.trim(), prompt = promptIn.value.trim();
+    if (!name) { nameIn.value = o.name; return; }
+    o.name = name; o.prompt = prompt;
+    await api().update_object(S.curId, o.id, name, prompt);
+    renderFilter();
+  }, 350);
+  const nameIn = h('input', { type: 'text', value: o.name, placeholder: 'Tên object', oninput: save });
+  const promptIn = h('textarea', { placeholder: 'Prompt mô tả object này (tiếng Anh cho Gemini hiểu tốt nhất)…', oninput: save }, o.prompt);
+  promptIn.value = o.prompt;
+  const last = o.files[o.files.length - 1];
+  const th = h('div', { class: 'th', title: last ? 'Xem ảnh mới nhất' : 'Chưa có ảnh',
+    onclick: () => last && openLightbox(o, last) }, last ? h('img', { 'data-src': last, alt: '' }) : ic('image'));
+  const status = objStatusOf(o.id);
+  return h('div', { class: 'obj' + (status ? ' ' + (status === 'run' ? 'running' : 'waiting') : ''), 'data-id': o.id },
+    h('div', { class: 'chk' }, h('input', { type: 'checkbox', checked: tk.has(o.id), onchange: e => {
+      e.target.checked ? tk.add(o.id) : tk.delete(o.id); updateRunUi(); } })),
+    th,
+    h('div', { class: 'mid' },
+      h('div', { class: 'head' }, nameIn,
+        h('div', { class: 'side' },
+          h('span', { class: 'st' }, status === 'run' ? h('span', { class: 'badge run' }, 'Đang tạo') :
+            status === 'wait' ? h('span', { class: 'badge wait' }, 'Đang chờ') : null),
+          o.files.length ? h('span', { class: 'badge n' }, o.files.length + ' ảnh') : null,
+          h('div', { class: 'row' },
+            h('button', { class: 'ibtn', title: 'Lên', disabled: i === 0, onclick: () => moveObj(o, -1) }, ic('up')),
+            h('button', { class: 'ibtn', title: 'Xuống', disabled: i === n - 1, onclick: () => moveObj(o, 1) }, ic('down')),
+            h('button', { class: 'ibtn', title: 'Xem prompt đầy đủ gửi Gemini', onclick: () => showFullPrompt(o) }, ic('eye')),
+            h('button', { class: 'ibtn danger', title: 'Xoá', onclick: () => deleteObj(o) }, ic('trash'))))),
+      promptIn));
+}
+async function addObject() {
+  const r = await api().add_object(S.curId, 'Object mới', '');
+  await refreshCur(); const row = document.querySelector(`.obj[data-id="${r.id}"] input[type=text]`);
+  if (row) { row.scrollIntoView({ block: 'center' }); row.select(); row.focus(); }
+}
+async function moveObj(o, d) { await api().move_object(S.curId, o.id, d); await refreshCur(); }
+async function deleteObj(o) {
+  if (!await confirmBox('Xoá object', `Xoá “${o.name}”? Ảnh đã tạo trên đĩa không bị xoá.`, 'Xoá', true)) return;
+  await api().delete_objects(S.curId, [o.id]); tickSet().delete(o.id); await refreshCur();
+}
+async function deleteTicked() {
+  const ids = [...tickSet()]; if (!ids.length) return;
+  if (!await confirmBox('Xoá object', `Xoá ${ids.length} object đã chọn?`, 'Xoá', true)) return;
+  await api().delete_objects(S.curId, ids); tickSet().clear(); await refreshCur();
+}
+async function refreshCur() {
+  S.sets = await api().list_sets(); renderSets();
+  S.cur = await api().get_set(S.curId);
+  renderObjects(); renderFilter(); renderGallery(); updateRunUi();
+}
+async function showFullPrompt(o) {
+  const text = await api().preview_prompt(S.curId, o.id);
+  const r = await modal({ title: 'Prompt gửi Gemini — ' + o.name, body: text, wide: true,
+    buttons: [{ id: 'copy', text: 'Copy', cls: 'ghost' }, { id: 'ok', text: 'Đóng' }] });
+  if (r === 'copy') { await api().copy_text(text); toast('Đã copy prompt.', 'ok'); }
+}
+async function exportPrompts() {
+  const r = await api().export_prompts(S.curId);
+  if (r.ok) toast('Đã lưu ' + r.path, 'ok'); else if (r.error) toast(r.error, 'error');
+}
+
+/* ---------------------------------------------------------------- import */
+async function openImport() {
+  let items = [];
+  const existing = new Set((await api().existing_names(S.curId)).map(n => n.toLowerCase()));
+  const list = h('div', { style: 'max-height:38vh;overflow-y:auto;margin-top:10px' });
+  const info = h('div', { class: 'hint', style: 'margin-top:8px' });
+  const dupSel = h('select', { style: 'width:auto' },
+    h('option', { value: 'skip' }, 'Bỏ qua object trùng tên'),
+    h('option', { value: 'overwrite' }, 'Ghi đè prompt object trùng tên'),
+    h('option', { value: 'both' }, 'Giữ cả hai (thêm số đuôi)'));
+  const ta = h('textarea', { rows: 6, placeholder: 'Dán nội dung vào đây, hoặc bấm “Chọn file…”\n\nFire Spell: a swirling orb of flame\nIce Spell: jagged shards of frost\n\n(hoặc dạng tiêu đề:  ## Fire Spell  rồi mô tả ở dòng dưới)' });
+  const render = () => {
+    list.replaceChildren();
+    items.forEach((it, i) => {
+      const dup = existing.has((it.name || '').toLowerCase());
+      list.append(h('div', { class: 'imp-row' + (dup ? ' dup' : '') },
+        h('div', { class: 'no' }, i + 1),
+        h('input', { type: 'text', value: it.name, title: dup ? 'Trùng tên với object đã có' : '', oninput: e => { it.name = e.target.value; } }),
+        h('textarea', { oninput: e => { it.prompt = e.target.value; } }, it.prompt),
+        h('button', { class: 'ibtn danger', onclick: () => { items.splice(i, 1); render(); } }, ic('x'))));
+    });
+    const dups = items.filter(it => existing.has((it.name || '').toLowerCase())).length;
+    info.textContent = items.length ? `${items.length} object sẽ được thêm` + (dups ? ` · ${dups} trùng tên (xử lý theo tuỳ chọn bên dưới)` : '') : 'Chưa có object nào được nhận diện.';
+    list.querySelectorAll('textarea').forEach(t => { t.value = t.textContent; });
+  };
+  const parse = debounce(async () => { items = await api().parse_text(ta.value); render(); }, 250);
+  ta.addEventListener('input', parse);
+  const pick = h('button', { class: 'btn ghost sm', onclick: async () => {
+    const r = await api().pick_prompt_file();
+    if (r.cancel) return; if (!r.ok) return toast(r.error, 'error');
+    ta.value = r.text; items = await api().parse_text(r.text); render(); toast('Đã đọc ' + r.name, 'ok');
+  } }, ...withIcon('folder', 'Chọn file…'));
+  const node = h('div', null,
+    h('div', { class: 'hint', style: 'margin-bottom:10px' }, 'Mỗi object = một tên + một prompt riêng. Nhận diện các kiểu: “Tên: prompt”, “Tên - prompt”, “Tên | prompt”, tiêu đề “## Tên” + dòng mô tả bên dưới, hoặc các khối cách nhau dòng trống (dòng đầu là tên). Có thể sửa từng dòng trước khi thêm.'),
+    h('div', { style: 'display:flex;gap:8px;align-items:center;margin-bottom:8px' }, pick, dupSel), ta, info, list);
+  const r = await modal({ title: 'Import prompt file', node, wide: true,
+    buttons: [{ id: null, text: 'Huỷ', cls: 'ghost' }, { id: 'ok', text: 'Thêm vào set' }] });
+  if (r !== 'ok') return;
+  const good = items.filter(it => (it.prompt || '').trim());
+  if (!good.length) return toast('Không có object nào để thêm.', 'error');
+  const res = await api().import_objects(S.curId, good, dupSel.value);
+  await refreshCur();
+  toast(`Đã thêm ${res.added} · ghi đè ${res.updated} · bỏ qua ${res.skipped}`, 'ok');
+}
+
+/* ------------------------------------------------------------- style tab */
+function renderStyle() {
+  const s = S.cur; const box = $('tabStyle'); box.replaceChildren();
+  const save = debounce(async () => { await api().update_set(S.curId, {
+    style: styleIn.value, prefix: preIn.value, suffix: sufIn.value }); }, 350);
+  const styleIn = h('textarea', { rows: 6, placeholder: 'Mô tả phong cách áp cho MỌI ảnh trong set: kỹ thuật vẽ, bảng màu, nét, ánh sáng, độ chi tiết, nền…', oninput: save });
+  styleIn.value = s.style || '';
+  const preIn = h('input', { type: 'text', value: s.prefix || '', placeholder: 'vd: A spell card icon of', oninput: save });
+  const sufIn = h('input', { type: 'text', value: s.suffix || '', placeholder: 'vd: centered, plain dark background, no text', oninput: save });
+  const chips = h('div', { class: 'chips' }, STYLE_PRESETS.map(p =>
+    h('span', { class: 'chip', title: p, onclick: () => { styleIn.value = p; save(); toast('Đã dùng preset. Chỉnh thêm cho hợp set của bạn.'); } }, p.split(',')[0])));
+  const ratios = h('div', { class: 'chips', style: 'margin-top:0' }, S.boot.ratios.map(r =>
+    h('span', { class: 'chip' + (s.ratio === r ? ' on' : ''), onclick: async () => {
+      s.ratio = r; await api().update_set(S.curId, { ratio: r }); renderStyle(); } }, r)));
+
+  const refImg = h('div', { class: 'refimg', id: 'refImg' }, s.has_ref ? 'Đang tải…' : 'Chưa có ảnh mẫu');
+  if (s.has_ref) api().ref_data(S.curId).then(u => { if (u) refImg.replaceChildren(h('img', { src: u })); });
+  const useRef = h('input', { type: 'checkbox', checked: s.use_ref !== false, onchange: async e => {
+    s.use_ref = e.target.checked; await api().update_set(S.curId, { use_ref: s.use_ref }); } });
+
+  box.append(
+    h('div', { class: 'card' },
+      h('label', { class: 'lbl' }, 'Phong cách chung của set'),
+      styleIn,
+      h('div', { class: 'hint', style: 'margin-top:8px' }, 'Đoạn này được chèn NGUYÊN VĂN vào mọi prompt của set — đây là thứ giữ cho cả bộ ảnh đồng bộ. Càng cụ thể (bảng màu, kiểu nét, ánh sáng, nền) thì càng ít lệch giữa các ảnh.'),
+      chips),
+    h('div', { class: 'card' },
+      h('label', { class: 'lbl' }, 'Ảnh style mẫu (khuyên dùng)'),
+      h('div', { class: 'refbox' }, refImg,
+        h('div', { style: 'flex:1;display:grid;gap:10px' },
+          h('div', { class: 'hint' }, 'Ảnh này được đính kèm vào MỌI lần tạo, kèm lệnh “bám đúng phong cách của ảnh này”. Đây là cách đồng bộ mạnh nhất. Mẹo: tạo thử 1 ảnh ưng ý, chuột phải ảnh trong bảng bên phải → “Dùng làm ảnh style mẫu của set”.'),
+          h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' },
+            h('button', { class: 'btn ghost sm', onclick: async () => { const r = await api().pick_style_ref(S.curId); if (r.cancel) return; r.ok ? (toast('Đã đặt ảnh mẫu.', 'ok'), loadCur().then(() => setTab('style'))) : toast(r.error, 'error'); } }, ...withIcon('folder', 'Chọn ảnh…')),
+            h('button', { class: 'btn ghost sm', onclick: async () => { const r = await api().paste_style_ref(S.curId); r.ok ? (toast('Đã dán ảnh mẫu.', 'ok'), loadCur().then(() => setTab('style'))) : toast(r.error, 'error'); } }, ...withIcon('clip', 'Dán từ clipboard')),
+            h('button', { class: 'btn ghost sm danger', disabled: !s.has_ref, onclick: async () => { await api().clear_style_ref(S.curId); loadCur().then(() => setTab('style')); } }, ...withIcon('trash', 'Bỏ ảnh mẫu'))),
+          h('label', { class: 'switch' }, useRef, 'Đính kèm ảnh mẫu vào mọi lần tạo')))),
+    h('div', { class: 'grid2' },
+      h('div', { class: 'card' }, h('label', { class: 'lbl' }, 'Tỉ lệ khung hình'), ratios),
+      h('div', { class: 'card' }, h('label', { class: 'lbl' }, 'Tiền tố / hậu tố cho mọi prompt'),
+        h('div', { style: 'display:grid;gap:8px' }, preIn, sufIn),
+        h('div', { class: 'hint', style: 'margin-top:8px' }, 'Bao quanh prompt của từng object (ví dụ “plain dark background, no text”).'))));
+}
+
+/* ----------------------------------------------------------------- tabs */
+function setTab(t) {
+  S.tab = t;
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === t));
+  $('tabObjects').style.display = t === 'objects' ? '' : 'none';
+  $('tabStyle').style.display = t === 'style' ? '' : 'none';
+}
+
+/* -------------------------------------------------------------- gallery */
+function renderFilter() {
+  const sel = $('gFilter'); sel.replaceChildren(h('option', { value: '' }, 'Tất cả object'));
+  if (S.cur) S.cur.objects.forEach(o => sel.append(h('option', { value: o.id }, o.name)));
+  sel.value = S.filter;
+  if (sel.value !== S.filter) { S.filter = ''; sel.value = ''; }
+}
+function galleryItems() {
+  if (!S.cur) return [];
+  const out = [];
+  for (const o of S.cur.objects) {
+    if (S.filter && o.id !== S.filter) continue;
+    for (const f of o.files) {
+      const m = f.match(/(\d{8}_\d{6})/); out.push({ o, path: f, stamp: m ? m[1] : '' });
+    }
+  }
+  out.sort((a, b) => b.stamp.localeCompare(a.stamp));
+  return out;
+}
+function renderGallery() {
+  const items = galleryItems();
+  $('gCount').textContent = items.length ? `(${items.length})` : '';
+  const box = $('gBody'); box.replaceChildren();
+  if (!items.length) {
+    box.append(h('div', { class: 'empty' }, h('div', { class: 'big' }, 'Chưa có ảnh'),
+      h('div', null, 'Tick object ở giữa rồi bấm “Tạo ảnh”. Ảnh xong sẽ hiện ở đây.')));
+    return;
+  }
+  const grid = h('div', { class: 'g-grid' });
+  for (const it of items) {
+    grid.append(h('div', { class: 'g-item', title: it.o.name,
+      onclick: () => openLightbox(it.o, it.path),
+      oncontextmenu: e => { e.preventDefault(); imageMenu(e.clientX, e.clientY, it.o, it.path); } },
+      h('img', { 'data-src': it.path, alt: '' }), h('div', { class: 'cap' }, it.o.name)));
+  }
+  box.append(grid); lazyThumbs(box);
+}
+function lazyThumbs(root) {
+  if (!S.thumbObs) S.thumbObs = new IntersectionObserver(entries => {
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      const img = e.target; S.thumbObs.unobserve(img);
+      const path = img.dataset.src, big = img.closest('.g-item') ? 400 : 120;
+      api().image_data(path, big).then(u => { if (u) img.src = u; });
+    }
+  }, { rootMargin: '200px' });
+  root.querySelectorAll('img[data-src]').forEach(i => S.thumbObs.observe(i));
+}
+function imageMenu(x, y, o, path) {
+  ctxMenu(x, y, [
+    { icon: 'eye', text: 'Xem lớn', run: () => openLightbox(o, path) },
+    { icon: 'pin', text: 'Dùng làm ảnh style mẫu của set', run: () => useAsRef(path) },
+    { icon: 'refresh', text: 'Tạo lại object này', run: () => generateIds([o.id]) },
+    '-',
+    { icon: 'image', text: 'Mở file', run: () => api().open_file(path) },
+    { icon: 'folder', text: 'Hiện trong thư mục', run: () => api().open_folder(path) },
+    { icon: 'copy', text: 'Copy ảnh', run: async () => { const r = await api().copy_image(path); toast(r.ok ? 'Đã copy ảnh.' : 'Không copy được.', r.ok ? 'ok' : 'error'); } },
+    '-',
+    { icon: 'trash', text: 'Xoá ảnh', run: async () => {
+      if (!await confirmBox('Xoá ảnh', 'Xoá file ảnh này khỏi đĩa?', 'Xoá', true)) return;
+      await api().delete_image(S.curId, o.id, path); await refreshCur(); } },
+  ]);
+}
+async function useAsRef(path) {
+  const r = await api().use_as_style_ref(S.curId, path);
+  if (!r.ok) return toast(r.error, 'error');
+  toast('Đã đặt làm ảnh style mẫu — các ảnh tạo sau sẽ bám theo ảnh này.', 'ok');
+  await loadCur(); setTab(S.tab);
+}
+async function openLightbox(o, path) {
+  const [url, info] = await Promise.all([api().image_data(path, 2200), api().image_info(path)]);
+  if (!url) return toast('Không đọc được ảnh.', 'error');
+  const img = h('img', { src: url });
+  const stage = h('div', { class: 'lb-stage' }, img);
+  let sc = 1, tx = 0, ty = 0, drag = null;
+  const apply = () => { img.style.transform = `translate(${tx}px,${ty}px) scale(${sc})`; };
+  const fit = () => {
+    const w = img.naturalWidth || 1, hh = img.naturalHeight || 1, r = stage.getBoundingClientRect();
+    sc = Math.min(r.width / w, r.height / hh, 1); tx = (r.width - w * sc) / 2; ty = (r.height - hh * sc) / 2; apply();
+  };
+  img.onload = fit;
+  stage.addEventListener('wheel', e => {
+    e.preventDefault(); const r = stage.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+    const k = e.deltaY < 0 ? 1.15 : 1 / 1.15, ns = Math.min(8, Math.max(0.1, sc * k));
+    tx = mx - (mx - tx) * ns / sc; ty = my - (my - ty) * ns / sc; sc = ns; apply();
+  }, { passive: false });
+  stage.addEventListener('mousedown', e => { drag = [e.clientX - tx, e.clientY - ty]; stage.style.cursor = 'grabbing'; });
+  window.addEventListener('mouseup', () => { drag = null; stage.style.cursor = ''; });
+  stage.addEventListener('mousemove', e => { if (drag) { tx = e.clientX - drag[0]; ty = e.clientY - drag[1]; apply(); } });
+  stage.addEventListener('dblclick', fit);
+  const close = () => { lb.remove(); document.removeEventListener('keydown', onKey); };
+  const onKey = e => { if (e.key === 'Escape') close(); };
+  document.addEventListener('keydown', onKey);
+  const b = (icon, text, fn, cls) => h('button', { class: 'btn ghost sm ' + (cls || ''), onclick: fn }, ...withIcon(icon, text));
+  const lb = h('div', { class: 'lightbox' },
+    h('div', { class: 'lb-top' },
+      h('div', { class: 'ttl' }, o.name, h('small', null, info.name ? `${info.w}×${info.h} · ${info.kb} KB · ${info.name}` : '')),
+      b('pin', 'Dùng làm style mẫu', () => { useAsRef(path); }),
+      b('refresh', 'Tạo lại', () => { close(); generateIds([o.id]); }),
+      b('folder', 'Thư mục', () => api().open_folder(path)),
+      b('copy', 'Copy', async () => { const r = await api().copy_image(path); toast(r.ok ? 'Đã copy ảnh.' : 'Không copy được.', r.ok ? 'ok' : 'error'); }),
+      b('trash', 'Xoá', async () => {
+        if (!await confirmBox('Xoá ảnh', 'Xoá file ảnh này khỏi đĩa?', 'Xoá', true)) return;
+        await api().delete_image(S.curId, o.id, path); close(); await refreshCur(); }, 'danger'),
+      b('x', 'Đóng', close)),
+    stage);
+  document.body.append(lb);
+}
+
+/* ---------------------------------------------------------- generation */
+async function generateIds(ids) {
+  const r = await api().generate(S.curId, ids);
+  if (!r.ok) return toast(r.error, 'error');
+  ids.forEach(id => tickSet().delete(id));
+  renderObjects(); poll();
+}
+function updateRunUi() {
+  const st = S.st, busy = !!st.busy || (st.queued || 0) > 0, n = S.cur ? tickSet().size : 0;
+  $('btnGen').disabled = !S.cur || n === 0;
+  setBtn($('btnGen'), 'sparkle', n ? `Tạo ${n} ảnh` : 'Tạo ảnh');
+  $('btnStop').disabled = !busy;
+  $('btnResume').style.display = st.paused ? '' : 'none';
+  $('tickInfo').textContent = S.cur ? `${n}/${S.cur.objects.length} object được chọn` : '';
+  const bar = $('bar'); bar.classList.toggle('indet', busy && !st.paused);
+  bar.firstElementChild.style.width = busy ? '' : '0';
+  $('status').replaceChildren(
+    st.progress ? h('span', { class: 'prog' }, st.progress) : '',
+    (st.queued ? `Còn ${st.queued} trong hàng đợi · ` : '') + (st.status || ''));
+  const dot = $('gDot'), txt = $('gText');
+  dot.className = 'dot ' + (st.logged_in === true ? 'ok' : st.logged_in === false ? 'bad' : 'busy');
+  txt.textContent = st.logged_in === true ? 'Gemini: đã đăng nhập' : st.logged_in === false ? 'Gemini: chưa đăng nhập' : 'Gemini: đang kiểm tra…';
+  setBtn($('btnGemini'), 'globe', st.gemini_visible ? 'Ẩn Gemini' : 'Mở Gemini');
+}
+function markRows() {
+  document.querySelectorAll('.obj').forEach(row => {
+    const s = objStatusOf(row.dataset.id);
+    row.classList.toggle('running', s === 'run'); row.classList.toggle('waiting', s === 'wait');
+    const slot = row.querySelector('.st'); if (!slot) return;
+    slot.replaceChildren(...(s === 'run' ? [h('span', { class: 'badge run' }, 'Đang tạo')] :
+      s === 'wait' ? [h('span', { class: 'badge wait' }, 'Đang chờ')] : []));
+  });
+}
+async function handleEvents(events) {
+  for (const ev of events || []) {
+    if (ev.kind === 'quota') {
+      const r = await modal({ title: ev.title, body: ev.body, buttons: [
+        { id: 'g', text: 'Mở Gemini', cls: 'ghost' }, { id: 'r', text: 'Tiếp tục', cls: 'resume' }, { id: null, text: 'Đóng', cls: 'ghost' }] });
+      if (r === 'g') api().toggle_gemini(); if (r === 'r') api().resume();
+    } else if (ev.kind === 'warn') await modal({ title: ev.title, body: ev.body });
+    else toast(ev.title + (ev.body ? ': ' + ev.body : ''), ev.kind === 'error' ? 'error' : '');
+  }
+}
+let polling = false;
+async function poll() {
+  if (polling) return; polling = true;
+  try {
+    const st = await api().state(); S.st = st;
+    updateRunUi(); markRows();
+    if (st.rev !== S.rev) {
+      const first = S.rev === -1; S.rev = st.rev;
+      if (!first && S.curId) {
+        S.sets = await api().list_sets(); renderSets();
+        S.cur = await api().get_set(S.curId);
+        renderFilter(); renderGallery(); refreshThumbsInRows();
+      }
+    }
+    await handleEvents(st.events);
+  } catch (e) { /* api chưa sẵn sàng */ } finally { polling = false; }
+}
+function refreshThumbsInRows() {
+  if (!S.cur) return;
+  for (const o of S.cur.objects) {
+    const row = document.querySelector(`.obj[data-id="${o.id}"]`); if (!row) continue;
+    const last = o.files[o.files.length - 1], th = row.querySelector('.th');
+    th.replaceChildren(last ? h('img', { 'data-src': last, alt: '' }) : ic('image'));
+    th.onclick = () => last && openLightbox(o, last);
+    const side = row.querySelector('.side'); let nb = side.querySelector('.badge.n');
+    if (o.files.length) { if (!nb) { nb = h('span', { class: 'badge n' }); side.insertBefore(nb, side.querySelector('.row')); } nb.textContent = o.files.length + ' ảnh'; }
+    else if (nb) nb.remove();
+  }
+  lazyThumbs($('tabObjects'));
+}
+
+/* ------------------------------------------------------------- settings */
+async function openSettings() {
+  const st = S.settings;
+  const wm = h('input', { type: 'checkbox', checked: st.watermark !== false, onchange: e => { st.watermark = e.target.checked; api().set_setting('watermark', st.watermark); } });
+  const pace = h('input', { type: 'checkbox', checked: st.pace_image !== false, onchange: e => { st.pace_image = e.target.checked; api().set_setting('pace_image', st.pace_image); } });
+  const out = h('div', { class: 'hint', style: 'word-break:break-all' }, S.boot.output_dir);
+  const node = h('div', { style: 'display:grid;gap:16px' },
+    h('div', null, h('label', { class: 'lbl' }, 'Thư mục lưu ảnh'), out,
+      h('div', { style: 'display:flex;gap:8px;margin-top:8px' },
+        h('button', { class: 'btn ghost sm', onclick: async () => { const r = await api().choose_output_dir(); if (r.ok) { S.boot.output_dir = r.path; out.textContent = r.path; } } }, ...withIcon('folder', 'Đổi…')),
+        h('button', { class: 'btn ghost sm', onclick: () => api().open_folder('') }, 'Mở'))),
+    h('label', { class: 'switch' }, wm, 'Tự xoá watermark Gemini khỏi ảnh đã lưu'),
+    h('label', { class: 'switch' }, pace, 'Nghỉ ngẫu nhiên 25–70 giây giữa các ảnh (giống người dùng thật, đỡ bị Gemini chặn)'),
+    h('div', null, h('label', { class: 'lbl' }, 'Bảo mật phiên đăng nhập'),
+      h('div', { class: 'hint' }, S.boot.session),
+      h('button', { class: 'btn ghost sm danger', style: 'margin-top:8px', onclick: async () => {
+        if (!await confirmBox('Xoá phiên đăng nhập', 'Đánh dấu xoá toàn bộ cookie, lịch sử, cache của cửa sổ Gemini. Đóng app để việc xoá được thực hiện; lần mở sau phải đăng nhập Google lại.', 'Đánh dấu xoá', true)) return;
+        const r = await api().forget_session(); toast(r.ok ? 'Sẽ xoá khi mở app lần tới — hãy đóng app.' : r.error, r.ok ? 'ok' : 'error'); } }, ...withIcon('trash', 'Xoá phiên đăng nhập'))),
+    h('div', { class: 'hint' }, `ImageSet ${S.boot.version} · liên hệ ${S.boot.contact}`));
+  await modal({ title: 'Cài đặt', node, buttons: [{ id: 'ok', text: 'Xong' }] });
+}
+
+/* ------------------------------------------------------------------ init */
+async function init() {
+  const boot = await api().boot(); S.boot = boot; S.settings = boot.settings;
+  $('logo').append(ic('spark'));
+  $('btnNewSet').append(ic('plus')); $('btnNewSet').onclick = newSet;
+  setBtn($('btnOutDir'), 'folder', 'Ảnh'); $('btnOutDir').onclick = () => api().open_folder('');
+  setBtn($('btnSettings'), 'sliders', 'Cài đặt'); $('btnSettings').onclick = openSettings;
+  setBtn($('btnGemini'), 'globe', 'Mở Gemini'); $('btnGemini').onclick = async () => { await api().toggle_gemini(); poll(); };
+  setBtn($('btnOpenSet'), 'folder', 'Thư mục ảnh'); $('btnOpenSet').onclick = () => api().open_set_folder(S.curId);
+  setBtn($('btnStop'), 'stop', 'Dừng'); $('btnStop').onclick = () => api().stop();
+  setBtn($('btnResume'), 'play', 'Tiếp tục'); $('btnResume').onclick = () => api().resume();
+  $('btnGen').onclick = () => generateIds([...tickSet()]);
+  $('setTitle').ondblclick = () => S.cur && renameSet(S.sets.find(s => s.id === S.curId));
+  document.querySelectorAll('.tab').forEach(b => b.onclick = () => setTab(b.dataset.tab));
+  $('gFilter').onchange = e => { S.filter = e.target.value; renderGallery(); };
+  const size = boot.settings.thumb_size || 170;
+  $('gSize').value = size; document.documentElement.style.setProperty('--thumb', size + 'px');
+  $('gSize').oninput = e => document.documentElement.style.setProperty('--thumb', e.target.value + 'px');
+  $('gSize').onchange = e => api().set_setting('thumb_size', +e.target.value);
+  S.sets = boot.sets; S.curId = boot.settings.last_set || '';
+  if (!S.sets.find(s => s.id === S.curId)) S.curId = S.sets[0]?.id || '';
+  renderSets(); await loadCur();
+  if (S.cur && !S.cur.objects.length) setTab(S.cur.style ? 'objects' : 'style');
+  setInterval(poll, 700); poll();
+}
+window.addEventListener('pywebviewready', init);
+</script>
+</body>
+</html>

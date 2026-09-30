@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
+release/
+.webview_data/
+debug_dump.html
+app_debug.log
+output/
+sets.json
+settings.json
+refs/
+# GeminiWatermarkTool: nhị phân của bên thứ ba (MIT), lấy ở github.com/allenk/GeminiWatermarkTool
+tools/*.exe

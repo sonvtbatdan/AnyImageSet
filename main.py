@@ -1,0 +1,426 @@
+"""
+ImageSet — tạo BỘ ảnh đồng bộ phong cách bằng gemini.google.com (dùng tài khoản
+Google đã đăng nhập, KHÔNG qua API/billing).
+
+Kiến trúc (giống AnyWallpaper/ReadAnyBook):
+  - Cửa sổ 1: trang gemini.google.com thật (WebView2). Đăng nhập xong thì bị làm
+    trong suốt (alpha=0), KHÔNG hide() — xem core_gemini.hide_gemini.
+  - Cửa sổ 2: giao diện (ui/index.html) nói chuyện với Python qua js_api, không mở
+    cổng localhost nào.
+"""
+
+import os
+import sys
+
+# Bản đóng gói chạy không console: sys.stdout/stderr = None, print() sẽ ném lỗi.
+if sys.stdout is None or sys.stderr is None:
+    _log = open(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "app_debug.log"),
+                "a", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr = _log
+
+# Chromium tự "ngủ đông" trang không hiển thị -> câu trả lời kẹt ở aria-busy. WebView2
+# đọc cờ từ biến môi trường RIÊNG (không phải QTWEBENGINE_CHROMIUM_FLAGS).
+os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
+    os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "")
+    + " --disable-backgrounding-occluded-windows"
+      " --disable-renderer-backgrounding"
+      " --disable-background-timer-throttling").strip()
+
+import ctypes  # noqa: E402
+
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+except Exception:
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+import base64  # noqa: E402
+import io  # noqa: E402
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+import webview  # noqa: E402
+from PIL import Image, ImageGrab  # noqa: E402
+
+import core_gemini as core  # noqa: E402
+from core_gemini import DOWNLOADS, get_output_dir, safe_name  # noqa: E402
+from engine import Engine, MAIN_WINDOW_TITLE, build_image_prompt  # noqa: E402
+from gemini_driver import GeminiDriver, GEMINI_URL  # noqa: E402
+from store import RATIOS, Store, parse_prompt_text  # noqa: E402
+
+webview.settings["ALLOW_DOWNLOADS"] = True
+
+APP_NAME = "ImageSet"
+APP_VERSION = "1.0"
+CONTACT_EMAIL = "sonvt.tzone@gmail.com"
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+
+STARTUP_WARNINGS = []
+
+
+class Api:
+    """Mọi method public ở đây gọi được từ JS: window.pywebview.api.<tên>(...).
+    Trả về dữ liệu JSON thuần. Chạy trên thread riêng nên được phép chặn."""
+
+    def __init__(self, store, main_window_ref):
+        self._store = store
+        self._main = main_window_ref      # list 1 phần tử, điền sau khi tạo cửa sổ
+        self.engine = None
+        self._thumb_cache = {}
+        self._thumb_lock = threading.Lock()
+
+    # ------------------------------------------------------------ khởi động
+    def boot(self):
+        st = self._store
+        return {
+            "app": APP_NAME, "version": APP_VERSION, "contact": CONTACT_EMAIL,
+            "ratios": RATIOS, "settings": st.settings,
+            "output_dir": str(get_output_dir()),
+            "sets": [self._set_summary(s) for s in st.sets],
+            "session": core.session_summary(),
+        }
+
+    @staticmethod
+    def _set_summary(s):
+        return {"id": s["id"], "name": s["name"], "count": len(s["objects"]),
+                "images": sum(len(o.get("files", [])) for o in s["objects"])}
+
+    def state(self):
+        return self.engine.snapshot() if self.engine else {"status": "Đang khởi động…", "events": []}
+
+    # ------------------------------------------------------------------ Set
+    def list_sets(self):
+        return [self._set_summary(s) for s in self._store.sets]
+
+    def get_set(self, set_id):
+        s = self._store.get_set(set_id)
+        if not s:
+            return None
+        out = dict(s)
+        out["has_ref"] = bool(s.get("style_ref")) and Path(s["style_ref"]).exists()
+        out["objects"] = [dict(o, files=[f for f in o.get("files", []) if Path(f).exists()])
+                          for o in s["objects"]]
+        return out
+
+    def create_set(self, name):
+        name = (name or "").strip()
+        if not name:
+            return {"ok": False, "error": "Tên set không được để trống."}
+        if any(s["name"].casefold() == name.casefold() for s in self._store.sets):
+            return {"ok": False, "error": "Đã có set trùng tên."}
+        s = self._store.create_set(name)
+        self._store.set_setting("last_set", s["id"])
+        return {"ok": True, "id": s["id"]}
+
+    def update_set(self, set_id, fields):
+        if "name" in fields:
+            name = (fields["name"] or "").strip()
+            if not name:
+                return {"ok": False, "error": "Tên set không được để trống."}
+            if any(s["name"].casefold() == name.casefold() and s["id"] != set_id
+                   for s in self._store.sets):
+                return {"ok": False, "error": "Đã có set trùng tên."}
+            fields["name"] = name
+        return {"ok": self._store.update_set(set_id, **fields)}
+
+    def delete_set(self, set_id):
+        return {"ok": self._store.delete_set(set_id)}
+
+    def set_last_set(self, set_id):
+        self._store.set_setting("last_set", set_id)
+
+    # --------------------------------------------------------------- Object
+    def add_object(self, set_id, name, prompt):
+        o = self._store.add_object(set_id, name or "Object", prompt or "")
+        return {"ok": bool(o), "id": o["id"] if o else ""}
+
+    def update_object(self, set_id, obj_id, name, prompt):
+        return {"ok": self._store.update_object(set_id, obj_id, name, prompt)}
+
+    def delete_objects(self, set_id, obj_ids):
+        return {"removed": self._store.delete_objects(set_id, obj_ids)}
+
+    def move_object(self, set_id, obj_id, direction):
+        return {"ok": self._store.move_object(set_id, obj_id, direction)}
+
+    # -------------------------------------------------------- import / export
+    def pick_prompt_file(self):
+        """Mở hộp thoại chọn file, trả về nội dung text (giao diện tự gọi parse_text)."""
+        path = self._dialog(webview.FileDialog.OPEN,
+                            file_types=("Text (*.txt;*.md;*.csv)", "All files (*.*)"))
+        if not path:
+            return {"ok": False, "cancel": True}
+        try:
+            raw = Path(path[0]).read_bytes()
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+        for enc in ("utf-8-sig", "utf-16", "cp1258", "cp1252"):
+            try:
+                return {"ok": True, "name": Path(path[0]).name, "text": raw.decode(enc)}
+            except (UnicodeDecodeError, UnicodeError):
+                continue
+        return {"ok": False, "error": "Không đọc được mã hoá của file."}
+
+    def parse_text(self, text):
+        return parse_prompt_text(text)
+
+    def import_objects(self, set_id, items, on_duplicate):
+        return self._store.import_objects(set_id, items, on_duplicate)
+
+    def existing_names(self, set_id):
+        s = self._store.get_set(set_id)
+        return [o["name"] for o in s["objects"]] if s else []
+
+    def export_prompts(self, set_id):
+        s = self._store.get_set(set_id)
+        if not s:
+            return {"ok": False}
+        path = self._dialog(webview.FileDialog.SAVE, save_filename=f"{safe_name(s['name'])}.txt")
+        if not path:
+            return {"ok": False, "cancel": True}
+        target = path if isinstance(path, str) else path[0]
+        try:
+            Path(target).write_text(self._store.export_text(set_id), encoding="utf-8")
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, "path": str(target)}
+
+    # ------------------------------------------------- ảnh style mẫu của set
+    def pick_style_ref(self, set_id):
+        path = self._dialog(webview.FileDialog.OPEN,
+                            file_types=("Ảnh (*.png;*.jpg;*.jpeg;*.webp)", "All files (*.*)"))
+        if not path:
+            return {"ok": False, "cancel": True}
+        err = self._store.set_style_ref(set_id, path[0])
+        return {"ok": not err, "error": err}
+
+    def paste_style_ref(self, set_id):
+        img = ImageGrab.grabclipboard()
+        if not isinstance(img, Image.Image):
+            return {"ok": False, "error": "Clipboard không có ảnh."}
+        tmp = Path(tempfile.gettempdir()) / f"imageset_ref_{int(time.time())}.png"
+        try:
+            img.save(tmp)
+            err = self._store.set_style_ref(set_id, tmp)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return {"ok": not err, "error": err}
+
+    def use_as_style_ref(self, set_id, path):
+        err = self._store.set_style_ref(set_id, path)
+        if not err:
+            self._store.update_set(set_id, use_ref=True)
+        return {"ok": not err, "error": err}
+
+    def clear_style_ref(self, set_id):
+        self._store.clear_style_ref(set_id)
+        return {"ok": True}
+
+    # ----------------------------------------------------------------- ảnh
+    def image_data(self, path, max_edge=320):
+        """Data URL JPEG đã thu nhỏ để hiển thị. Có cache theo (path, mtime, cỡ)."""
+        try:
+            p = Path(path)
+            key = (str(p), p.stat().st_mtime_ns, max_edge)
+        except OSError:
+            return ""
+        with self._thumb_lock:
+            hit = self._thumb_cache.get(key)
+        if hit:
+            return hit
+        try:
+            img = Image.open(p)
+            img.load()
+            full = img.size
+            img = img.convert("RGB")
+            img.thumbnail((max_edge, max_edge))
+            buf = io.BytesIO()
+            img.save(buf, "JPEG", quality=85 if max_edge > 600 else 80)
+        except (OSError, ValueError):
+            return ""
+        url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+        with self._thumb_lock:
+            if len(self._thumb_cache) > 600:
+                self._thumb_cache.clear()
+            self._thumb_cache[key] = url
+        return url
+
+    def image_info(self, path):
+        try:
+            p = Path(path)
+            with Image.open(p) as im:
+                w, h = im.size
+            return {"w": w, "h": h, "kb": p.stat().st_size // 1024, "name": p.name}
+        except (OSError, ValueError):
+            return {}
+
+    def ref_data(self, set_id):
+        s = self._store.get_set(set_id)
+        if not s or not s.get("style_ref"):
+            return ""
+        return self.image_data(s["style_ref"], 480)
+
+    def open_file(self, path):
+        try:
+            os.startfile(path)
+        except OSError:
+            pass
+
+    def open_folder(self, path=""):
+        try:
+            if path and Path(path).exists():
+                subprocess.Popen(["explorer", "/select,", str(Path(path))])
+            else:
+                folder = Path(path) if path else get_output_dir()
+                folder.mkdir(parents=True, exist_ok=True)
+                os.startfile(folder)
+        except OSError:
+            pass
+
+    def open_set_folder(self, set_id):
+        s = self._store.get_set(set_id)
+        if s:
+            folder = get_output_dir() / safe_name(s["name"])
+            folder.mkdir(parents=True, exist_ok=True)
+            os.startfile(folder)
+
+    def copy_image(self, path):
+        try:
+            img = Image.open(path)
+            img.load()
+        except (OSError, ValueError):
+            return {"ok": False}
+        return {"ok": core.set_clipboard_image(img)}
+
+    def delete_image(self, set_id, obj_id, path):
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+        self._store.remove_file(set_id, obj_id, path)
+        if self.engine:
+            self.engine.rev += 1
+        return {"ok": True}
+
+    # -------------------------------------------------------------- tạo ảnh
+    def preview_prompt(self, set_id, obj_id):
+        s = self._store.get_set(set_id)
+        o = self._store.get_object(set_id, obj_id)
+        if not s or not o:
+            return ""
+        return build_image_prompt(s, o["prompt"], bool(s.get("use_ref") and s.get("style_ref")))
+
+    def generate(self, set_id, obj_ids):
+        if not self.engine:
+            return {"ok": False, "error": "Engine chưa sẵn sàng."}
+        err = self.engine.enqueue(set_id, obj_ids)
+        return {"ok": not err, "error": err}
+
+    def stop(self):
+        if self.engine:
+            self.engine.stop()
+
+    def resume(self):
+        if self.engine:
+            self.engine.resume()
+
+    def toggle_gemini(self):
+        if self.engine:
+            self.engine.toggle_gemini()
+        return self.engine.gemini_visible if self.engine else False
+
+    # ------------------------------------------------------------- cài đặt
+    def set_setting(self, key, value):
+        self._store.set_setting(key, value)
+        return True
+
+    def choose_output_dir(self):
+        path = self._dialog(webview.FileDialog.FOLDER)
+        if not path:
+            return {"ok": False, "cancel": True}
+        core.set_output_dir(path[0])
+        self._store.set_setting("output_dir", path[0])
+        return {"ok": True, "path": path[0]}
+
+    def forget_session(self):
+        err = core.request_session_wipe()
+        return {"ok": not err, "error": err}
+
+    def quit(self):
+        os._exit(0)
+
+    def js_error(self, msg):
+        # Lỗi JS của giao diện -> app_debug.log để dò khi không có DevTools.
+        try:
+            with open(core.APP_DIR / "app_debug.log", "a", encoding="utf-8") as fh:
+                fh.write(f"[JS] {msg}\n")
+        except OSError:
+            pass
+
+    def copy_text(self, text):
+        # navigator.clipboard có thể bị chặn trong WebView2; dùng đường Win32.
+        try:
+            subprocess.run(["clip"], input=text.encode("utf-16le"), creationflags=core.NO_WINDOW)
+            return True
+        except OSError:
+            return False
+
+    # ------------------------------------------------------------ nội bộ
+    def _dialog(self, kind, **kwargs):
+        win = self._main[0]
+        return win.create_file_dialog(kind, **kwargs) if win else None
+
+
+def run_control_panel(gemini_window, api):
+    time.sleep(1.5)
+    if not DOWNLOADS.attach(gemini_window):
+        STARTUP_WARNINGS.append(
+            "Không móc được sự kiện tải file của trình duyệt. Ảnh sẽ chỉ lưu được "
+            "bản xem trước 1024px thay vì bản đầy đủ. Thử mở lại app.")
+    api.engine = Engine(api._store, gemini_window, GeminiDriver)
+    api.engine.startup_check(list(STARTUP_WARNINGS))
+    STARTUP_WARNINGS.clear()
+
+
+def main():
+    core.wipe_session_if_requested()
+    core.STORAGE_DIR.mkdir(exist_ok=True)
+    core.harden_session_store(core.STORAGE_DIR)
+    core.purge_legacy_session(core.STORAGE_DIR)
+    leak = core.cloud_synced_warning(core.STORAGE_DIR)
+    if leak:
+        STARTUP_WARNINGS.append(
+            f"Phiên đăng nhập Google đang nằm trong thư mục đồng bộ '{leak}' — coi như "
+            "đã tải lên máy chủ bên thứ ba. Nên chuyển app ra ngoài.")
+    core.DEBUG_DUMP_PATH.unlink(missing_ok=True)   # bản DOM cũ có tiêu đề chat riêng tư
+
+    store = Store()
+    if store.settings.get("output_dir"):
+        core.set_output_dir(store.settings["output_dir"])
+
+    main_ref = [None]
+    api = Api(store, main_ref)
+
+    gemini_window = webview.create_window(
+        "Gemini (nền) - đăng nhập Google ở đây", url=GEMINI_URL, width=1100, height=850)
+    # Người dùng bấm X cửa sổ Gemini: chỉ giấu đi, đóng thật là app mất đường điều khiển.
+    gemini_window.events.closing += lambda: (core.hide_gemini(gemini_window) or False)
+
+    html = (core.RESOURCE_DIR / "ui" / "index.html").read_text(encoding="utf-8")
+    main_window = webview.create_window(
+        MAIN_WINDOW_TITLE, html=html, js_api=api, width=1480, height=900,
+        min_size=(1100, 700), background_color="#0c0d11", text_select=True)
+    main_ref[0] = main_window
+    main_window.events.closed += lambda: os._exit(0)
+
+    webview.start(run_control_panel, (gemini_window, api),
+                  private_mode=False, storage_path=str(core.STORAGE_DIR), gui="edgechromium")
+
+
+if __name__ == "__main__":
+    main()
