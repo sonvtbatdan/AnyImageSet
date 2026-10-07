@@ -84,4 +84,4 @@ Test không cần Gemini: `python tests/test_batch.py`, `python tests/test_subje
 
 Ứng dụng điều khiển trang web Gemini bằng tài khoản của bạn, nên tuân theo hạn mức và điều khoản sử dụng của Google;
 giao diện Gemini thay đổi thì công cụ có thể cần cập nhật. Không liên kết với Google.
-`GeminiWatermarkTool` là phần mềm bên thứ ba (MIT), xem `tools/GeminiWatermarkTool-LICENSE.txt`.
+Giấy phép: [MIT](LICENSE). `GeminiWatermarkTool` là phần mềm bên thứ ba (MIT), xem `tools/GeminiWatermarkTool-LICENSE.txt`.
