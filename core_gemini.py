@@ -431,6 +431,24 @@ def raise_gemini_window():
         pass
 
 
+def foreground_hwnd():
+    """Cửa sổ đang có OS focus (của người dùng) — để trả focus lại đúng chỗ sau khi mượn tạm cửa sổ Gemini."""
+    try:
+        return int(_user32.GetForegroundWindow() or 0)
+    except Exception:
+        return 0
+
+
+def restore_foreground(hwnd) -> bool:
+    """Trả OS focus về `hwnd` (không kéo cửa sổ nào khác lên trước). False nếu không làm được."""
+    try:
+        if hwnd and _user32.IsWindow(hwnd):
+            return bool(_user32.SetForegroundWindow(hwnd))
+    except Exception:
+        pass
+    return False
+
+
 def raise_window_by_title(prefix: str):
     """Trả OS focus về cửa sổ điều khiển sau khi mượn tạm để bắn Ctrl+V."""
     try:

@@ -65,8 +65,43 @@ def looks_like_quota(text):
     return any(h in low for h in QUOTA_HINTS)
 
 
-def build_image_prompt(set_data: dict, obj_prompt: str, has_ref: bool) -> str:
-    """Prompt cuối gửi Gemini. Dùng chung cho cả 'xem trước prompt' ở giao diện."""
+SUBJECT_KIND_EN = {"character": "CHARACTER", "setting": "SETTING"}
+MAX_SUBJECT_IMAGES = 8             # tổng ảnh nhân vật/bối cảnh đính cho MỘT ảnh (Gemini nhận ≤10 ảnh/prompt, chừa chỗ cho ảnh style)
+SUBJECT_IMAGE_MAX_EDGE = 1024      # ảnh tham khảo chủ thể thu nhỏ về cỡ này trước khi dán (dán nhiều ảnh nên giữ nhẹ)
+
+SUBJECT_REF_RULE = ("For each CHARACTER / SETTING reference: draw that exact subject so it is clearly recognisable from its "
+                    "reference images — same face, build, armour or clothing, colours, markings and silhouette (a vehicle: same "
+                    "shape, livery and design details; a place: same architecture, landmarks, palette and atmosphere). Render it "
+                    "in the art style above, in the pose, action and composition described under Subject. Never copy a "
+                    "CHARACTER reference's own pose, framing or background; a SETTING reference is the environment to recreate.")
+
+
+def subject_ref_block(subjects, first_index=1) -> str:
+    """Chú thích cho các ảnh nhân vật/bối cảnh đính kèm: ảnh thứ mấy là của chủ thể nào (ảnh được dán theo ĐÚNG thứ tự này).
+    subjects = [{'label','kind','desc','images'}], 'images' chỉ cần có len()."""
+    order, notes, idx = [], [], first_index
+    for s in subjects or []:
+        n = len(s.get("images") or [])
+        if not n:
+            continue
+        span = f"image {idx}" if n == 1 else f"images {idx}-{idx + n - 1}"
+        idx += n
+        kind = SUBJECT_KIND_EN.get(s.get("kind"), "CHARACTER")
+        order.append(f'{span} = {kind} "{s["label"]}"')
+        if (s.get("desc") or "").strip():
+            notes.append(f'"{s["label"]}": {" ".join(s["desc"].split())}')
+    if not order:
+        return ""
+    head = "Reference images are attached in this order: " + ("image 1 = STYLE reference; " if first_index > 1 else "") + "; ".join(order) + "."
+    out = [head, SUBJECT_REF_RULE]
+    if notes:
+        out.append("Reference notes — " + " ".join(f"{n}." if not n.endswith(".") else n for n in notes))
+    return "\n".join(out)
+
+
+def build_image_prompt(set_data: dict, obj_prompt: str, has_ref: bool, subjects=None) -> str:
+    """Prompt cuối gửi Gemini. Dùng chung cho cả 'xem trước prompt' ở giao diện. `subjects` (tuỳ chọn, chỉ batch dùng):
+    nhân vật/bối cảnh có ảnh tham khảo đính kèm sau ảnh style — xem subject_ref_block."""
     style = (set_data.get("style") or "").strip()
     parts = ["Generate an image."]
     subject = " ".join(p for p in (set_data.get("prefix", "").strip(),
@@ -78,12 +113,15 @@ def build_image_prompt(set_data: dict, obj_prompt: str, has_ref: bool) -> str:
                      f"rendering, palette, line work, lighting and level of detail): {style}")
     if has_ref:
         parts.append(STYLE_REF_NOTE)
+    block = subject_ref_block(subjects, 2 if has_ref else 1)
+    if block:
+        parts.append(block)
     parts.append(f"Aspect ratio {set_data.get('ratio') or '1:1'}.")
     return "\n".join(parts)
 
 
 class Job:
-    def __init__(self, set_data, obj, ref_image=None):
+    def __init__(self, set_data, obj, ref_image=None, subjects=None):
         self.set_id = set_data["id"]
         self.set_name = set_data["name"]
         self.obj_id = obj["id"]
@@ -93,6 +131,10 @@ class Job:
         self.set_snapshot = {k: set_data.get(k, "") for k in
                              ("id", "name", "style", "ratio", "prefix", "suffix")}
         self.ref_image = ref_image
+        self.subjects = subjects or []     # [{'label','kind','desc','images':[PIL]}] — ảnh nhân vật/bối cảnh (chỉ chế độ batch)
+
+    def subject_images(self):
+        return [im for s in self.subjects for im in s["images"]]
 
     def label(self):
         return f"{self.name} · {self.set_name}"
@@ -119,6 +161,10 @@ class Engine:
         self._lock = threading.Lock()
         self._current_key = None           # (set_id, obj_id) đang chạy
         self._queued_keys = []
+        # {obj_id: [{'label','kind','desc','images':[đường dẫn]}]} do batch.py gắn: nhân vật/bối cảnh nào xuất hiện trong ảnh nào.
+        # Giao diện thường không dùng (rỗng) nên cách tạo ảnh cũ không đổi.
+        self.subject_refs = {}
+        self._subject_img_cache = {}       # (đường dẫn, mtime, cỡ) -> PIL đã thu nhỏ, đỡ giải mã lại cho mỗi cảnh
         threading.Thread(target=self._worker_loop, daemon=True).start()
 
     # ------------------------------------------------------------ trạng thái
@@ -223,7 +269,7 @@ class Engine:
         ref = self._load_ref(s)
         self.cancel_flag.clear()
         for o in objs:
-            self.job_queue.put(Job(s, o, ref))
+            self.job_queue.put(Job(s, o, ref, self._load_subjects(self.subject_refs.get(o["id"]))))
             self._queued_keys.append((s["id"], o["id"]))
         self.set_status(f"Đã xếp hàng {len(objs)} object.")
         return ""
@@ -241,6 +287,34 @@ class Engine:
             self.emit("warn", "Không đọc được ảnh style mẫu",
                       "Ảnh mẫu của set bị lỗi, các ảnh sẽ được tạo mà không đính kèm mẫu.")
             return None
+
+    def _load_subjects(self, specs):
+        """Đọc ảnh nhân vật/bối cảnh của một object (thu nhỏ, có nhớ đệm). Tối đa MAX_SUBJECT_IMAGES ảnh; ảnh hỏng thì bỏ qua và
+        báo cảnh báo — vẫn vẽ tiếp với những ảnh còn lại. Chủ thể không còn ảnh nào thì bỏ hẳn."""
+        out, total = [], 0
+        for sp in specs or []:
+            imgs = []
+            for path in sp.get("images") or []:
+                if total >= MAX_SUBJECT_IMAGES:
+                    break
+                try:
+                    key = (str(path), Path(path).stat().st_mtime_ns, SUBJECT_IMAGE_MAX_EDGE)
+                    img = self._subject_img_cache.get(key)
+                    if img is None:
+                        with Image.open(path) as raw:
+                            img = raw.convert("RGB")
+                        img.thumbnail((SUBJECT_IMAGE_MAX_EDGE, SUBJECT_IMAGE_MAX_EDGE))
+                        self._subject_img_cache[key] = img
+                except (OSError, ValueError):
+                    self.emit("warn", "Không đọc được ảnh tham khảo",
+                              f"«{sp.get('label')}»: {Path(str(path)).name} bị lỗi, bỏ qua ảnh này.")
+                    continue
+                imgs.append(img)
+                total += 1
+            if imgs:
+                out.append({"label": sp.get("label") or "subject", "kind": sp.get("kind") or "character",
+                            "desc": sp.get("desc") or "", "images": imgs})
+        return out
 
     def stop(self):
         self.cancel_flag.set()
@@ -317,22 +391,49 @@ class Engine:
         self.driver.new_chat()
         return self.driver.ask_text(prompt, **kwargs)
 
-    def _ask_image(self, prompt, label="", ref_image=None, **kwargs):
+    def _ask_image(self, prompt, label="", ref_image=None, extra_images=None, **kwargs):
         """Luôn mở chat mới trước khi vẽ. Có ảnh mẫu thì dán vào ô soạn thảo NGAY
         SAU khi chat mới sẵn sàng, TRƯỚC khi điền prompt. Đính thất bại thì DỪNG,
-        không âm thầm vẽ thiếu ảnh mẫu: mất đồng bộ style là lỗi khó thấy nhất."""
+        không âm thầm vẽ thiếu ảnh mẫu: mất đồng bộ style là lỗi khó thấy nhất.
+        `extra_images` (ảnh nhân vật/bối cảnh) được dán SAU ảnh style, đúng thứ tự mà prompt đã đánh số."""
         self._pace()
         try:
             chat = self.driver.new_chat()
             if not chat.get("ok"):
                 self.set_status(f"{label}: không mở được chat mới ({chat.get('error')}).")
-            if ref_image is not None:
-                attach = self._paste_ref_image(ref_image)
+            imgs = ([ref_image] if ref_image is not None else []) + list(extra_images or [])
+            if imgs:
+                attach = self._paste_ref_images(imgs)
                 if not attach.get("ok"):
                     return attach
             return self.driver.ask_image(prompt, **kwargs)
         finally:
             self._last_image_call = time.monotonic()
+
+    def _paste_ref_images(self, images) -> dict:
+        """Dán NHIỀU ảnh trong MỘT lần mượn cửa sổ Gemini: nhớ cửa sổ người dùng đang dùng, đưa Gemini lên trước ĐÚNG MỘT lần,
+        dán lần lượt từng ảnh, rồi trả focus về cửa sổ người dùng (không kéo ImageSet lên trên đè các cửa sổ khác)."""
+        prev = core.foreground_hwnd()
+        raised = False
+        try:
+            for img in images:
+                if not core.set_clipboard_image(img):
+                    return {"ok": False, "error": "CLIPBOARD_SET_FAILED"}
+                focus = self.driver.focus_input()
+                if not focus.get("ok"):
+                    return focus
+                if not core.gemini_hwnd():
+                    return {"ok": False, "error": "NO_GEMINI_WINDOW"}
+                if not raised:
+                    core.raise_gemini_window()
+                    raised = True
+                    time.sleep(0.3)
+                core.send_ctrl_v()
+                time.sleep(1.2)
+            return {"ok": True}
+        finally:
+            if raised and not core.restore_foreground(prev):
+                core.raise_window_by_title(MAIN_WINDOW_TITLE)
 
     def _paste_ref_image(self, image) -> dict:
         """Đưa ảnh lên clipboard Windows rồi bắn Ctrl+V THẬT vào đúng lúc cửa sổ
@@ -373,10 +474,11 @@ class Engine:
         label = job.label()
         self.set_progress(f"Đang tạo ảnh: {label}")
         has_ref = job.ref_image is not None
-        image_prompt = build_image_prompt(job.set_snapshot, job.prompt, has_ref)
+        image_prompt = build_image_prompt(job.set_snapshot, job.prompt, has_ref, job.subjects)
+        extra = job.subject_images()
 
         res = self._ask_image(image_prompt, label=label, timeout=300,
-                              cancel=self.cancel_flag.is_set, ref_image=job.ref_image)
+                              cancel=self.cancel_flag.is_set, ref_image=job.ref_image, extra_images=extra)
 
         # Gemini trả lời bằng CHỮ thay vì vẽ: từ chối bản quyền -> viết lại bỏ tên
         # riêng rồi thử lại; trục trặc nhất thời -> thử lại y nguyên.
@@ -391,11 +493,11 @@ class Engine:
             if looks_like_refusal(res.get("text")):
                 safe = self._make_safe_prompt(job.prompt)
                 if safe:
-                    image_prompt = build_image_prompt(job.set_snapshot, safe, has_ref)
+                    image_prompt = build_image_prompt(job.set_snapshot, safe, has_ref, job.subjects)
             else:
                 self.set_progress(f"Không ra ảnh, thử lại: {label}")
             res = self._ask_image(image_prompt, label=label, timeout=300,
-                                  cancel=self.cancel_flag.is_set, ref_image=job.ref_image)
+                                  cancel=self.cancel_flag.is_set, ref_image=job.ref_image, extra_images=extra)
             if not res.get("ok") and res.get("error") == "NO_IMAGE_IN_RESPONSE":
                 self._log_refusal(job, image_prompt, res.get("text"))
 
@@ -601,6 +703,8 @@ class Engine:
             "file": path.name, "chat": chat, "style_ref": job.ref_image is not None,
             "prompt": image_prompt,
         }
+        if job.subjects:
+            record["subjects"] = [{"label": s["label"], "images": len(s["images"])} for s in job.subjects]
         try:
             with (out_dir / "_prompts.jsonl").open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")

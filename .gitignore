@@ -13,3 +13,7 @@ settings.json
 refs/
 # GeminiWatermarkTool: nhị phân của bên thứ ba (MIT), lấy ở github.com/allenk/GeminiWatermarkTool
 tools/*.exe
+
+# Backup cục bộ
+.backup_*/
+.webview_data/

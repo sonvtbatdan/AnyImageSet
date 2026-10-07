@@ -37,6 +37,7 @@ except Exception:
         pass
 
 import base64  # noqa: E402
+import json  # noqa: E402
 import io  # noqa: E402
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
@@ -62,15 +63,26 @@ IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 
 STARTUP_WARNINGS = []
 
+# Chế độ BATCH do app khác (AnyVideo) điều khiển: `main.py --batch spec.json` — xem batch.py.
+BATCH_SPEC_PATH = None
+if "--batch" in sys.argv:
+    _i = sys.argv.index("--batch")
+    BATCH_SPEC_PATH = sys.argv[_i + 1] if _i + 1 < len(sys.argv) else None
+
 
 class Api:
     """Mọi method public ở đây gọi được từ JS: window.pywebview.api.<tên>(...).
-    Trả về dữ liệu JSON thuần. Chạy trên thread riêng nên được phép chặn."""
+    Trả về dữ liệu JSON thuần. Chạy trên thread riêng nên được phép chặn.
+
+    CẤM đặt thuộc tính CÔNG KHAI (không gạch dưới) giữ đối tượng nặng ở đây (engine, cửa sổ, driver…): lúc trang nạp xong
+    pywebview duyệt dir(api) và tự ĐI SÂU đệ quy vào mọi thuộc tính công khai. `api.engine` → driver → window → native →
+    WinForms/COM khiến nó đụng hàng nghìn thuộc tính chéo luồng, trì hoãn sự kiện `loaded` và có thể làm cả hai cửa sổ
+    "not responding" vĩnh viễn khi máy bận (đã tái hiện: bật mọi lõi CPU rồi mở --batch). Vì vậy mọi thứ nội bộ là `_xxx`."""
 
     def __init__(self, store, main_window_ref):
         self._store = store
         self._main = main_window_ref      # list 1 phần tử, điền sau khi tạo cửa sổ
-        self.engine = None
+        self._engine = None
         self._thumb_cache = {}
         self._thumb_lock = threading.Lock()
 
@@ -91,7 +103,7 @@ class Api:
                 "images": sum(len(o.get("files", [])) for o in s["objects"])}
 
     def state(self):
-        return self.engine.snapshot() if self.engine else {"status": "Đang khởi động…", "events": []}
+        return self._engine.snapshot() if self._engine else {"status": "Đang khởi động…", "events": []}
 
     # ------------------------------------------------------------------ Set
     def list_sets(self):
@@ -303,8 +315,8 @@ class Api:
         except OSError as exc:
             return {"ok": False, "error": str(exc)}
         self._store.remove_file(set_id, obj_id, path)
-        if self.engine:
-            self.engine.rev += 1
+        if self._engine:
+            self._engine.rev += 1
         return {"ok": True}
 
     # -------------------------------------------------------------- tạo ảnh
@@ -316,23 +328,23 @@ class Api:
         return build_image_prompt(s, o["prompt"], bool(s.get("use_ref") and s.get("style_ref")))
 
     def generate(self, set_id, obj_ids):
-        if not self.engine:
+        if not self._engine:
             return {"ok": False, "error": "Engine chưa sẵn sàng."}
-        err = self.engine.enqueue(set_id, obj_ids)
+        err = self._engine.enqueue(set_id, obj_ids)
         return {"ok": not err, "error": err}
 
     def stop(self):
-        if self.engine:
-            self.engine.stop()
+        if self._engine:
+            self._engine.stop()
 
     def resume(self):
-        if self.engine:
-            self.engine.resume()
+        if self._engine:
+            self._engine.resume()
 
     def toggle_gemini(self):
-        if self.engine:
-            self.engine.toggle_gemini()
-        return self.engine.gemini_visible if self.engine else False
+        if self._engine:
+            self._engine.toggle_gemini()
+        return self._engine.gemini_visible if self._engine else False
 
     # ------------------------------------------------------------- cài đặt
     def set_setting(self, key, value):
@@ -382,9 +394,29 @@ def run_control_panel(gemini_window, api):
         STARTUP_WARNINGS.append(
             "Không móc được sự kiện tải file của trình duyệt. Ảnh sẽ chỉ lưu được "
             "bản xem trước 1024px thay vì bản đầy đủ. Thử mở lại app.")
-    api.engine = Engine(api._store, gemini_window, GeminiDriver)
-    api.engine.startup_check(list(STARTUP_WARNINGS))
+    api._engine = Engine(api._store, gemini_window, GeminiDriver)
+    api._engine.startup_check(list(STARTUP_WARNINGS))
     STARTUP_WARNINGS.clear()
+    if BATCH_SPEC_PATH:
+        _start_batch(api)
+
+
+def _start_batch(api):
+    import batch
+    try:
+        batch.start_in_thread(api._store, api._engine, BATCH_SPEC_PATH)
+    except Exception as exc:  # noqa: BLE001 - spec hỏng/thiếu: báo ra status file nếu đọc được, rồi thoát
+        msg = f"Không chạy được batch: {exc}"
+        try:
+            with open(core.APP_DIR / "app_debug.log", "a", encoding="utf-8") as fh:
+                fh.write(f"[batch] {msg}\n")
+            raw = json.loads(Path(BATCH_SPEC_PATH).read_text(encoding="utf-8-sig"))
+            Path(raw["status_path"]).write_text(
+                json.dumps({"state": "error", "message": msg, "updated": time.time(), "pid": os.getpid()},
+                           ensure_ascii=False), encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
+        os._exit(1)
 
 
 def main():
@@ -417,6 +449,10 @@ def main():
         min_size=(1100, 700), background_color="#0c0d11", text_select=True)
     main_ref[0] = main_window
     main_window.events.closed += lambda: os._exit(0)
+    # Chế độ batch chỉ được gửi yêu cầu tạo ảnh SAU khi cả giao diện lẫn trang Gemini đã nạp xong (xem batch.wait_ready).
+    import batch
+    gemini_window.events.loaded += lambda: batch.READY["gemini"].set()
+    main_window.events.loaded += lambda: batch.READY["ui"].set()
 
     webview.start(run_control_panel, (gemini_window, api),
                   private_mode=False, storage_path=str(core.STORAGE_DIR), gui="edgechromium")
