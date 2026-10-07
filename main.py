@@ -2,7 +2,7 @@
 ImageSet — tạo BỘ ảnh đồng bộ phong cách bằng gemini.google.com (dùng tài khoản
 Google đã đăng nhập, KHÔNG qua API/billing).
 
-Kiến trúc (giống AnyWallpaper/ReadAnyBook):
+Kiến trúc:
   - Cửa sổ 1: trang gemini.google.com thật (WebView2). Đăng nhập xong thì bị làm
     trong suốt (alpha=0), KHÔNG hide() — xem core_gemini.hide_gemini.
   - Cửa sổ 2: giao diện (ui/index.html) nói chuyện với Python qua js_api, không mở
@@ -63,7 +63,7 @@ IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 
 STARTUP_WARNINGS = []
 
-# Chế độ BATCH do app khác (AnyVideo) điều khiển: `main.py --batch spec.json` — xem batch.py.
+# Chế độ BATCH do chương trình khác điều khiển: `main.py --batch spec.json` — xem batch.py.
 BATCH_SPEC_PATH = None
 if "--batch" in sys.argv:
     _i = sys.argv.index("--batch")

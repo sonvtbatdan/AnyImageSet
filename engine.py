@@ -1,7 +1,7 @@
 """
 Engine của ImageSet: hàng đợi tạo ảnh qua Gemini, không phụ thuộc giao diện.
 
-Khác AnyWallpaper: KHÔNG có bước "hỏi Gemini mô tả chủ đề". Prompt gửi đi là
+KHÔNG có bước "hỏi Gemini mô tả chủ đề". Prompt gửi đi là
   [khối STYLE chung của set] + [prompt của object] + [tỉ lệ]
 ghép từ dữ liệu người dùng nhập, nguyên văn — nên mọi ảnh trong set nhận cùng một
 khối style, và (tuỳ chọn) cùng một ảnh style mẫu đính kèm.

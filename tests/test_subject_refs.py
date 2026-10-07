@@ -170,7 +170,7 @@ check([r["label"] for r in eng2.subject_refs[objs["scene_001"]]] == ["Horus Prim
 B.os.replace = flaky_replace
 runner.write("running", "thử")
 B.os.replace = real_replace
-check(st_calls["n"] == 4 and (tmp / "st.json").exists(), "ghi trạng thái bị WinError 5 (AnyVideo đang đọc) -> thử lại, KHÔNG sập batch")
+check(st_calls["n"] == 4 and (tmp / "st.json").exists(), "ghi trạng thái bị WinError 5 (file đang bị chương trình khác đọc) -> thử lại, KHÔNG sập batch")
 B.os.replace = lambda a, b: (_ for _ in ()).throw(PermissionError(5, "Access is denied"))
 B.time.sleep = lambda s: None
 runner.write("running", "khoá mãi")

@@ -1,5 +1,5 @@
 """
-Chế độ BATCH của ImageSet — để app khác (AnyVideo) điều khiển, không cần bấm gì trong giao diện.
+Chế độ BATCH của ImageSet — để chương trình khác điều khiển, không cần bấm gì trong giao diện.
 
     run.bat --batch spec.json        (hoặc:  python main.py --batch spec.json)
 
@@ -120,7 +120,7 @@ class BatchRunner:
         tmp = self.status_path.with_name(self.status_path.name + ".tmp")
         self.status_path.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        # Windows: AnyVideo đang mở file trạng thái để đọc thì os.replace báo WinError 5 (Access denied) trong tích tắc.
+        # Windows: chương trình điều khiển đang mở file trạng thái để đọc thì os.replace báo WinError 5 (Access denied) trong tích tắc.
         # Thử lại vài lần; vẫn không được thì BỎ QUA lần cập nhật này (~1s sau có lần kế) chứ không để lỗi làm sập cả batch.
         for attempt in range(25):
             try:

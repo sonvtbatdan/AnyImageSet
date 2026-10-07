@@ -1,5 +1,5 @@
 """
-Lõi dùng chung với AnyWallpaper: đường dẫn, bảo mật phiên đăng nhập, bắt sự kiện
+Lõi Gemini: đường dẫn, bảo mật phiên đăng nhập, bắt sự kiện
 tải file của WebView2, dán ảnh tham chiếu qua clipboard, xoá watermark, điều khiển
 cửa sổ Gemini bằng Win32.
 
@@ -76,7 +76,7 @@ def harden_session_store(path: Path) -> str:
 
     CHỈ đặt trên thư mục, KHÔNG dùng /T: cờ (OI)(CI) là cờ kế thừa của thư mục;
     ép lên từng file con thì file thành DACL RỖNG và chính app cũng hết đọc nổi
-    cookie (đã vấp thật bên AnyWallpaper)."""
+    cookie (đã vấp thật)."""
     if not path.exists():
         return "chưa có thư mục phiên"
     user = os.environ.get("USERNAME") or ""
