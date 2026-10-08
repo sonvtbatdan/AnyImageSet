@@ -62,6 +62,9 @@ CONTACT_EMAIL = "sonvt.tzone@gmail.com"
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 
 STARTUP_WARNINGS = []
+# `--background` (đi kèm --batch): chạy nền — giao diện ImageSet ẩn hẳn, cửa sổ Gemini trong suốt + không hiện trên thanh tác vụ.
+# Cần đăng nhập Gemini thì cửa sổ Gemini TỰ hiện (batch.wait_login) rồi lại ẩn.
+BACKGROUND = "--background" in sys.argv
 
 # Chế độ BATCH do chương trình khác điều khiển: `main.py --batch spec.json` — xem batch.py.
 BATCH_SPEC_PATH = None
@@ -389,6 +392,8 @@ class Api:
 
 
 def run_control_panel(gemini_window, api):
+    if BACKGROUND:
+        core.stealth_start()
     time.sleep(1.5)
     if not DOWNLOADS.attach(gemini_window):
         STARTUP_WARNINGS.append(
@@ -439,14 +444,15 @@ def main():
     api = Api(store, main_ref)
 
     gemini_window = webview.create_window(
-        "Gemini (nền) - đăng nhập Google ở đây", url=GEMINI_URL, width=1100, height=850)
+        f"Gemini (nền){core.PROFILE_TAG} - đăng nhập Google ở đây", url=GEMINI_URL, width=1100, height=850,
+        hidden=BACKGROUND)
     # Người dùng bấm X cửa sổ Gemini: chỉ giấu đi, đóng thật là app mất đường điều khiển.
     gemini_window.events.closing += lambda: (core.hide_gemini(gemini_window) or False)
 
     html = (core.RESOURCE_DIR / "ui" / "index.html").read_text(encoding="utf-8")
     main_window = webview.create_window(
         MAIN_WINDOW_TITLE, html=html, js_api=api, width=1480, height=900,
-        min_size=(1100, 700), background_color="#0c0d11", text_select=True)
+        min_size=(1100, 700), background_color="#0c0d11", text_select=True, hidden=BACKGROUND)
     main_ref[0] = main_window
     main_window.events.closed += lambda: os._exit(0)
     # Chế độ batch chỉ được gửi yêu cầu tạo ảnh SAU khi cả giao diện lẫn trang Gemini đã nạp xong (xem batch.wait_ready).

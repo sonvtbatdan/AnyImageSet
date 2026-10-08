@@ -13,11 +13,11 @@ from pathlib import Path
 
 from PIL import Image
 
-from core_gemini import APP_DIR, safe_name
+from core_gemini import DATA_DIR, safe_name
 
-SETS_PATH = APP_DIR / "sets.json"
-SETTINGS_PATH = APP_DIR / "settings.json"
-REFS_DIR = APP_DIR / "refs"
+SETS_PATH = DATA_DIR / "sets.json"          # DATA_DIR = thư mục app, hoặc profiles/<tên>/ khi chạy với --profile
+SETTINGS_PATH = DATA_DIR / "settings.json"
+REFS_DIR = DATA_DIR / "refs"
 
 RATIOS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "21:9"]
 REF_MAX_EDGE = 1280

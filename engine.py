@@ -33,7 +33,7 @@ BG_RETRY_DELAY_S = 90
 BG_RETRY_MAX = 6
 PACE_IMAGE = (25.0, 70.0)
 REF_IMAGE_MAX_EDGE = 1280
-MAIN_WINDOW_TITLE = "ImageSet"
+MAIN_WINDOW_TITLE = "ImageSet" + core.PROFILE_TAG
 
 SELECTOR_ERRORS = ("NO_INPUT_FOUND", "NO_SEND_BUTTON", "NO_DOWNLOAD_BUTTON", "NO_RESPONSE")
 
@@ -424,11 +424,13 @@ class Engine:
                     return focus
                 if not core.gemini_hwnd():
                     return {"ok": False, "error": "NO_GEMINI_WINDOW"}
-                if not raised:
-                    core.raise_gemini_window()
-                    raised = True
-                    time.sleep(0.3)
-                core.send_ctrl_v()
+                if not self.driver.paste_cdp():                  # đường chính: phím gửi thẳng vào trang, không đụng cửa sổ nào khác
+                    if not raised:                               # dự phòng (không có CDP): mượn foreground, và CHỈ dán khi Gemini thật sự đã foreground
+                        core.raise_gemini_window()
+                        raised = True
+                        time.sleep(0.3)
+                    if not core.send_ctrl_v():
+                        return {"ok": False, "error": "GEMINI_NOT_FOREGROUND"}
                 time.sleep(1.2)
             return {"ok": True}
         finally:
@@ -446,11 +448,15 @@ class Engine:
             return focus
         if not core.gemini_hwnd():
             return {"ok": False, "error": "NO_GEMINI_WINDOW"}
-        core.raise_gemini_window()
-        time.sleep(0.3)
-        core.send_ctrl_v()
+        if not self.driver.paste_cdp():                          # xem _paste_ref_images
+            core.raise_gemini_window()
+            time.sleep(0.3)
+            sent = core.send_ctrl_v()
+            time.sleep(0.3)
+            core.raise_window_by_title(MAIN_WINDOW_TITLE)
+            if not sent:
+                return {"ok": False, "error": "GEMINI_NOT_FOREGROUND"}
         time.sleep(1.2)
-        core.raise_window_by_title(MAIN_WINDOW_TITLE)
         return {"ok": True}
 
     def _make_safe_prompt(self, base: str):

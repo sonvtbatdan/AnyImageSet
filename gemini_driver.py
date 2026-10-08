@@ -635,6 +635,17 @@ class GeminiDriver:
         except Exception:  # noqa: BLE001
             return False
 
+    def paste_cdp(self) -> bool:
+        """Ctrl+V gửi THẲNG vào trang Gemini qua DevTools (Input.dispatchKeyEvent + lệnh "paste"): trusted như phím thật nhưng không
+        phụ thuộc cửa sổ nào đang active, nên KHÔNG BAO GIỜ dán nhầm vào app khác. Phải focus ô soạn thảo bằng JS trước (focus_input).
+        False nếu không gọi được CDP (backend không phải WebView2)."""
+        self.cdp("Emulation.setFocusEmulationEnabled", '{"enabled":true}')       # trang coi như đang focus dù cửa sổ ẩn/không active
+        base = '{"type":"%s","modifiers":2,"windowsVirtualKeyCode":86,"code":"KeyV","key":"v"%s}'
+        if not self.cdp("Input.dispatchKeyEvent", base % ("rawKeyDown", ',"commands":["paste"]')):
+            return False
+        time.sleep(0.05)
+        return self.cdp("Input.dispatchKeyEvent", base % ("keyUp", ""))
+
     def real_click(self, x: float, y: float) -> bool:
         """Bấm chuột THẬT tại toạ độ trong trang.
 

@@ -39,8 +39,20 @@ def get_resource_dir() -> Path:
 
 APP_DIR = get_app_dir()
 RESOURCE_DIR = get_resource_dir()
-STORAGE_DIR = APP_DIR / ".webview_data"
-DEBUG_DUMP_PATH = APP_DIR / "debug_dump.html"
+
+# HỒ SƠ (làn): `main.py --profile b` chạy một ImageSet THỨ HAI song song với ImageSet thường, đăng nhập một tài khoản Gemini KHÁC.
+# Mỗi hồ sơ có phiên đăng nhập riêng (.webview_data_<tên>), dữ liệu riêng (profiles/<tên>/sets.json, settings.json, refs/) và tên
+# cửa sổ riêng ("ImageSet [B]", "Gemini (nền) [B] - …"). Không có --profile = hành vi cũ, đường dẫn cũ.
+PROFILE = ""
+if "--profile" in sys.argv:
+    _i = sys.argv.index("--profile")
+    PROFILE = re.sub(r"[^a-z0-9]", "", (sys.argv[_i + 1] if _i + 1 < len(sys.argv) else "").lower())[:12]
+PROFILE_TAG = f" [{PROFILE.upper()}]" if PROFILE else ""
+DATA_DIR = APP_DIR / "profiles" / PROFILE if PROFILE else APP_DIR
+if PROFILE:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+STORAGE_DIR = APP_DIR / (f".webview_data_{PROFILE}" if PROFILE else ".webview_data")
+DEBUG_DUMP_PATH = DATA_DIR / "debug_dump.html"
 _output_dir = APP_DIR / "output"
 
 
@@ -344,12 +356,17 @@ def set_clipboard_image(image: Image.Image) -> bool:
     return True
 
 
-def send_ctrl_v():
-    """Phím THẬT ở tầng OS -> trang nhận isTrusted=true như người dùng tự bấm."""
+def send_ctrl_v() -> bool:
+    """Phím THẬT ở tầng OS (đường dự phòng khi không gọi được CDP). Phím OS đi vào CỬA SỔ ĐANG ACTIVE, nên CHỈ bắn khi chính cửa sổ
+    Gemini đang là foreground — nếu không thì Ctrl+V rơi vào app khác của người dùng (chat, trình soạn thảo…). Trả False = không bắn."""
+    hwnd = gemini_hwnd()
+    if not hwnd or int(_user32.GetForegroundWindow() or 0) != int(hwnd):
+        return False
     _user32.keybd_event(VK_CONTROL, 0, 0, 0)
     _user32.keybd_event(VK_V, 0, 0, 0)
     _user32.keybd_event(VK_V, 0, KEYEVENTF_KEYUP, 0)
     _user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+    return True
 
 
 # ------------------------------------------------ cửa sổ Gemini (Win32)
@@ -363,14 +380,20 @@ ONSCREEN_POS = (120, 80)
 
 
 def find_hwnd(prefix: str):
+    """Cửa sổ cấp cao của CHÍNH TIẾN TRÌNH NÀY có tiêu đề bắt đầu bằng `prefix`. Lọc theo tiến trình để hai ImageSet chạy song
+    song (hai làn Gemini) không bao giờ ẩn/dán/nâng nhầm cửa sổ của nhau."""
     target = []
+    me = os.getpid()
 
     @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
     def callback(hwnd, _lparam):
         buf = ctypes.create_unicode_buffer(256)
         _user32.GetWindowTextW(hwnd, buf, 256)
         if buf.value.startswith(prefix):
-            target.append(hwnd)
+            owner = ctypes.c_ulong(0)
+            _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value == me:
+                target.append(hwnd)
         return True
 
     _user32.EnumWindows(callback, 0)
@@ -381,21 +404,62 @@ def gemini_hwnd():
     return find_hwnd(GEMINI_WINDOW_PREFIX)
 
 
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_TRANSPARENT, WS_EX_NOACTIVATE = 0x00000020, 0x08000000     # cửa sổ vô hình: chuột xuyên qua, không bao giờ giành active
+WS_EX_APPWINDOW = 0x00040000      # WinForms đặt sẵn cờ này -> ép có nút thanh tác vụ, BẤT CHẤP TOOLWINDOW: phải gỡ cả hai
+SW_HIDE, SW_SHOWNOACTIVATE = 0, 4
+STEALTH = False          # chế độ nền (--background): cửa sổ Gemini ẩn khỏi thanh tác vụ/Alt-Tab khi không cần hiện
+
+
+def _set_taskbar(hwnd, shown: bool):
+    """Hiện/ẩn nút trên thanh tác vụ qua WS_EX_TOOLWINDOW (đổi kiểu này phải ẩn rồi hiện lại cửa sổ — hiện KHÔNG giành focus)."""
+    style = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    ghost = WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
+    want = ((style & ~WS_EX_TOOLWINDOW & ~ghost) | WS_EX_APPWINDOW) if shown else ((style | WS_EX_TOOLWINDOW | ghost) & ~WS_EX_APPWINDOW)
+    if want != style:
+        visible = bool(_user32.IsWindowVisible(hwnd))
+        if visible:
+            _user32.ShowWindow(hwnd, SW_HIDE)
+        _user32.SetWindowLongW(hwnd, GWL_EXSTYLE, want)
+        if visible:
+            _user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+
+
 def hide_gemini(window):
     """KHÔNG dùng window.hide() và không đẩy ra ngoài màn hình: cả hai làm
     Chromium coi trang là ẩn/occluded rồi treo timer (câu trả lời kẹt ở
     aria-busy). Giữ nguyên vị trí nhưng gắn WS_EX_LAYERED + alpha=0: cửa sổ vẫn
-    nằm trong vùng hiển thị mà trong suốt hoàn toàn."""
+    nằm trong vùng hiển thị mà trong suốt hoàn toàn. Chế độ nền (STEALTH) còn bỏ nút khỏi thanh tác vụ."""
     try:
         hwnd = gemini_hwnd()
         if hwnd:
             style = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
             _user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED)
             _user32.SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA)
+            if STEALTH:
+                _set_taskbar(hwnd, False)
         else:
             window.move(*OFFSCREEN_POS)
     except Exception:
         pass
+
+
+def stealth_start(timeout: float = 15.0) -> bool:
+    """Chế độ nền: cửa sổ Gemini được tạo ẨN (hidden=True). Chờ nó có handle, làm trong suốt + bỏ khỏi thanh tác vụ rồi mới cho
+    'hiện' không giành focus (SW_SHOWNOACTIVATE) để trang chạy như cửa sổ thường (không bị Chromium coi là ẩn/treo timer)."""
+    global STEALTH
+    STEALTH = True
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        hwnd = gemini_hwnd()
+        if hwnd:
+            style = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            _user32.SetWindowLongW(hwnd, GWL_EXSTYLE, (style | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW)
+            _user32.SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA)
+            _user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+            return True
+        time.sleep(0.1)
+    return False
 
 
 def show_gemini(window):
@@ -404,6 +468,8 @@ def show_gemini(window):
         if hwnd:
             style = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
             _user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style & ~WS_EX_LAYERED)
+            if STEALTH:
+                _set_taskbar(hwnd, True)
         window.show()
         window.move(*ONSCREEN_POS)
     except Exception:
