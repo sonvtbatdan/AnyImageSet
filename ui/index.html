@@ -153,6 +153,11 @@
             display: grid; place-items: center; color: var(--text-faint); font-size: 12px; text-align: center; overflow: hidden; padding: 6px; }
   .refimg img { width: 100%; height: 100%; object-fit: contain; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .acct-row { display: grid; grid-template-columns: 22px minmax(90px, 1fr) minmax(120px, 1.2fr) minmax(130px, 150px) auto auto; gap: 8px; align-items: center; margin: 6px 0; }
+  .acct-row.head { font-size: 11px; color: var(--text-dim); margin-bottom: 0; }
+  .acct-row.off input[type=text] { opacity: .5; }
+  .acct-row .stat { font-size: 12px; }
+  .acct-row .stat.ok { color: var(--ok, #34d399); } .acct-row .stat.bad { color: #f87171; } .acct-row .stat.mid { color: #fbbf24; }
   .switch { display: flex; align-items: center; gap: 9px; font-size: 13px; color: var(--text-dim); cursor: pointer; }
 
   .runrow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -758,7 +763,7 @@ function updateRunUi() {
   setBtn($('btnGen'), 'sparkle', n ? `Tạo ${n} ảnh` : 'Tạo ảnh');
   $('btnStop').disabled = !busy;
   $('btnResume').style.display = st.paused ? '' : 'none';
-  $('tickInfo').textContent = S.cur ? `${n}/${S.cur.objects.length} object được chọn` : '';
+  $('tickInfo').textContent = S.cur ? `${n}/${S.cur.objects.length} object được chọn` + ((S.accN || 1) > 1 ? ` · tạo bằng ${S.accN} tài khoản song song` : '') : '';
   const bar = $('bar'); bar.classList.toggle('indet', busy && !st.paused);
   bar.firstElementChild.style.width = busy ? '' : '0';
   $('status').replaceChildren(
@@ -820,16 +825,57 @@ function refreshThumbsInRows() {
 }
 
 /* ------------------------------------------------------------- settings */
+/* ---------------------------------------------------------- tài khoản Gemini (tạo ảnh nhiều luồng) */
+function agoText(ts) {
+  if (!ts) return ''; const d = Math.max(0, Date.now() / 1000 - ts);
+  return d < 90 ? 'vừa xong' : d < 5400 ? Math.round(d / 60) + ' phút trước' : d < 172800 ? Math.round(d / 3600) + ' giờ trước' : Math.round(d / 86400) + ' ngày trước';
+}
+async function loadAccts() { const r = await api().accounts_list(); S.accN = r.enabled; S.accts = r.accounts; return r; }
+function acctRow(a, refresh) {
+  const stat = a.logged_in === true ? ['ok', `● đã đăng nhập (${agoText(a.checked_at)})`]
+    : a.logged_in === false ? ['mid', `● chưa đăng nhập (${agoText(a.checked_at)})`] : a.has_session ? ['', '● chưa kiểm tra'] : ['bad', '● chưa đăng nhập'];
+  const save = async fields => { const r = await api().account_update(a.id, fields); if (r.error) toast(r.error, 'error'); else { S.accN = r.enabled; S.accts = r.accounts; if ('enabled' in fields) refresh(); updateRunUi(); } };
+  const cb = h('input', { type: 'checkbox', checked: a.enabled, title: 'Bật = tài khoản này tham gia tạo ảnh (một luồng riêng)', onchange: e => save({ enabled: e.target.checked }) });
+  const label = h('input', { type: 'text', value: a.label, maxlength: '40', placeholder: 'Tên gọi', onchange: e => save({ label: e.target.value }) });
+  const email = h('input', { type: 'text', value: a.email, maxlength: '80', placeholder: 'Email Google (để nhận biết)', onchange: e => save({ email: e.target.value }) });
+  const login = h('button', { class: 'btn ghost sm', title: a.id === 'main' ? 'Hiện cửa sổ Gemini của ImageSet' : 'Mở cửa sổ Gemini của tài khoản này để đăng nhập Google',
+    onclick: async () => { const r = await api().account_login(a.id); if (r.error) toast(r.error, 'error'); else toast(r.how === 'main' ? 'Đã hiện cửa sổ Gemini — đăng nhập Google ở đó.' : 'Đã mở cửa sổ Gemini của tài khoản — đăng nhập Google ở đó (một lần), xong có thể đóng.'); } }, 'Đăng nhập');
+  const del = a.id === 'main' ? h('span', { class: 'hint', title: 'Tài khoản chính là hồ sơ mặc định — không xoá được' }, 'chính')
+    : h('button', { class: 'btn ghost sm danger', title: 'Xoá tài khoản + phiên đăng nhập của nó', onclick: async () => {
+        if (!await confirmBox('Xoá tài khoản', `Xoá “${a.label}”? Phiên đăng nhập và dữ liệu hồ sơ của nó cũng bị xoá (ảnh đã tạo không bị ảnh hưởng).`, 'Xoá', true)) return;
+        const r = await api().account_remove(a.id); if (r.error) toast(r.error, 'error'); else { S.accN = r.enabled; S.accts = r.accounts; refresh(); updateRunUi(); } } }, ...withIcon('trash', ''));
+  return h('div', { class: 'acct-row' + (a.enabled ? '' : ' off'), 'data-id': a.id }, cb, label, email, h('span', { class: 'stat ' + stat[0] }, stat[1]), login, del);
+}
+function acctSection() {
+  const sum = h('div', { class: 'hint' }), list = h('div'), box = h('div', null,
+    h('label', { class: 'lbl' }, 'Tài khoản Gemini — tạo ảnh nhiều luồng'), sum,
+    h('div', { class: 'hint', style: 'margin:4px 0 6px' }, 'Mỗi tài khoản là một luồng riêng chạy song song (không giới hạn số tài khoản). Bấm “Tạo” khi bật từ 2 tài khoản: ImageSet tự chia các object cho các tài khoản. ' +
+      'ImageSet KHÔNG lưu mật khẩu — thêm tài khoản rồi bấm “Đăng nhập”, đăng nhập Google một lần trong cửa sổ Gemini, phiên được nhớ. Email chỉ để bạn nhận biết.'),
+    h('div', { class: 'acct-row head' }, h('span'), h('span', null, 'Tên gọi'), h('span', null, 'Email Google'), h('span', null, 'Đăng nhập'), h('span'), h('span')), list);
+  async function refresh(mode) {
+    const r = await loadAccts(); const typing = box.contains(document.activeElement) && document.activeElement.tagName === 'INPUT' && document.activeElement.type === 'text';
+    sum.innerHTML = `<b>${r.enabled}</b> tài khoản đang bật → <b>${Math.max(1, r.enabled)}</b> luồng song song` + (r.enabled < 1 ? ' — bật ít nhất 1 tài khoản' : '');
+    if (mode !== 'poll' || !typing) list.replaceChildren(...r.accounts.map(a => acctRow(a, refresh)));
+  }
+  box.append(h('div', { style: 'display:flex;gap:8px;margin-top:6px' },
+    h('button', { class: 'btn sm', onclick: async () => { const r = await api().account_add('', ''); S.accN = r.enabled; await refresh(); toast('Đã thêm tài khoản — nhập tên/email, bấm “Đăng nhập” để đăng nhập Google một lần.'); } }, '+ Thêm tài khoản'),
+    h('button', { class: 'btn ghost sm', onclick: () => refresh() }, '↻ Làm mới trạng thái')));
+  refresh();
+  return { node: box, timer: setInterval(() => refresh('poll'), 3000) };
+}
+
 async function openSettings() {
   const st = S.settings;
   const wm = h('input', { type: 'checkbox', checked: st.watermark !== false, onchange: e => { st.watermark = e.target.checked; api().set_setting('watermark', st.watermark); } });
   const pace = h('input', { type: 'checkbox', checked: st.pace_image !== false, onchange: e => { st.pace_image = e.target.checked; api().set_setting('pace_image', st.pace_image); } });
   const out = h('div', { class: 'hint', style: 'word-break:break-all' }, S.boot.output_dir);
+  const acct = acctSection();
   const node = h('div', { style: 'display:grid;gap:16px' },
     h('div', null, h('label', { class: 'lbl' }, 'Thư mục lưu ảnh'), out,
       h('div', { style: 'display:flex;gap:8px;margin-top:8px' },
         h('button', { class: 'btn ghost sm', onclick: async () => { const r = await api().choose_output_dir(); if (r.ok) { S.boot.output_dir = r.path; out.textContent = r.path; } } }, ...withIcon('folder', 'Đổi…')),
         h('button', { class: 'btn ghost sm', onclick: () => api().open_folder('') }, 'Mở'))),
+    acct.node,
     h('label', { class: 'switch' }, wm, 'Tự xoá watermark Gemini khỏi ảnh đã lưu'),
     h('label', { class: 'switch' }, pace, 'Nghỉ ngẫu nhiên 25–70 giây giữa các ảnh (giống người dùng thật, đỡ bị Gemini chặn)'),
     h('div', null, h('label', { class: 'lbl' }, 'Bảo mật phiên đăng nhập'),
@@ -838,7 +884,8 @@ async function openSettings() {
         if (!await confirmBox('Xoá phiên đăng nhập', 'Đánh dấu xoá toàn bộ cookie, lịch sử, cache của cửa sổ Gemini. Đóng app để việc xoá được thực hiện; lần mở sau phải đăng nhập Google lại.', 'Đánh dấu xoá', true)) return;
         const r = await api().forget_session(); toast(r.ok ? 'Sẽ xoá khi mở app lần tới — hãy đóng app.' : r.error, r.ok ? 'ok' : 'error'); } }, ...withIcon('trash', 'Xoá phiên đăng nhập'))),
     h('div', { class: 'hint' }, `ImageSet ${S.boot.version} · liên hệ ${S.boot.contact}`));
-  await modal({ title: 'Cài đặt', node, buttons: [{ id: 'ok', text: 'Xong' }] });
+  await modal({ title: 'Cài đặt', node, wide: true, buttons: [{ id: 'ok', text: 'Xong' }] });
+  clearInterval(acct.timer); loadAccts().then(updateRunUi);
 }
 
 /* ------------------------------------------------------------------ init */
@@ -864,6 +911,7 @@ async function init() {
   if (!S.sets.find(s => s.id === S.curId)) S.curId = S.sets[0]?.id || '';
   renderSets(); await loadCur();
   if (S.cur && !S.cur.objects.length) setTab(S.cur.style ? 'objects' : 'style');
+  loadAccts().then(updateRunUi).catch(() => {});
   setInterval(poll, 700); poll();
 }
 window.addEventListener('pywebviewready', init);

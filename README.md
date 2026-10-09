@@ -47,6 +47,7 @@ Tất cả nằm cạnh `ImageSet.exe`, không gửi đi đâu ngoài gemini.goo
 | `output/<Set>/<Object>_<thời gian>.png` | ảnh đã tạo, kèm `_prompts.jsonl` |
 | `sets.json`, `settings.json`, `refs/` | dữ liệu set/object, cài đặt, ảnh tham khảo |
 | `.webview_data/` | phiên đăng nhập Google (WebView2 mã hoá cookie bằng DPAPI, thư mục chỉ mình bạn đọc được) |
+| `accounts.json`, `.webview_data_<id>/`, `profiles/<id>/` | sổ tài khoản Gemini + phiên đăng nhập/dữ liệu của từng tài khoản phụ |
 
 > **Đừng chia sẻ thư mục `.webview_data/`** — đó là phiên đăng nhập Google của bạn.
 
@@ -68,6 +69,22 @@ Mỗi object trong spec có thể kèm ảnh tham khảo nhân vật/bối cản
 
 Test không cần Gemini: `python tests/test_batch.py`, `python tests/test_subject_refs.py`.
 
+## Nhiều tài khoản Gemini (tạo ảnh nhiều luồng)
+
+Không giới hạn số tài khoản. Mỗi tài khoản Google là một **hồ sơ** riêng (phiên đăng nhập + dữ liệu riêng) chạy **song song một luồng**:
+
+1. **Cài đặt → Tài khoản Gemini → + Thêm tài khoản**, đặt tên gọi (email chỉ để bạn nhận biết — ImageSet **không lưu mật khẩu**).
+2. Bấm **Đăng nhập** ở từng tài khoản: cửa sổ Gemini của hồ sơ đó hiện ra, đăng nhập Google như bình thường **một lần**, phiên được nhớ.
+3. Tick các tài khoản muốn dùng. Từ **2 tài khoản bật trở lên**, bấm **Tạo** là các object được đưa vào một **hàng đợi chung** và mỗi tài khoản
+   (tài khoản chính chạy ngay trong cửa sổ này, các tài khoản khác chạy ngầm) **tự lấy object kế tiếp khi rảnh** — luồng nhanh làm nhiều hơn,
+   luồng đang chờ đăng nhập không làm chậm cả nhóm, ảnh gộp về cùng một thư mục. Tài khoản nào hết hạn mức thì trả việc đang làm dở lại hàng đợi
+   cho tài khoản khác ngay; object Gemini không trả ảnh được thử ở một tài khoản **khác** (tối đa 2 lần); luồng chết/treo được trả việc và mở lại.
+
+Chế độ batch cũng dùng được: thêm `"accounts": ["main", "a2", ...]` vào spec (từ 2 tài khoản) thì `--batch` chạy bộ điều phối không cửa sổ
+(`multi.py`) với cùng mã thoát. Chạy riêng một tài khoản phụ: `main.py --profile a2`; chỉ mở cửa sổ đăng nhập: `main.py --login --profile a2`.
+Danh sách tài khoản nằm trong `accounts.json`; trạng thái đăng nhập ở `login.json` của từng hồ sơ; hồ sơ phụ ở `.webview_data_<id>/` và `profiles/<id>/`
+(**đừng chia sẻ** các thư mục `.webview_data*`). Test: `python tests/test_multi.py`, `tests/test_multi_gui.py`, `tests/ui_accounts.py`.
+
 ## Cấu trúc mã nguồn
 
 | File | Vai trò |
@@ -78,6 +95,7 @@ Test không cần Gemini: `python tests/test_batch.py`, `python tests/test_subje
 | `store.py` | dữ liệu set/object (`sets.json`) + parser import |
 | `gemini_driver.py` | điều khiển trang Gemini |
 | `batch.py` | chế độ batch |
+| `accounts.py` · `multi.py` · `winwatch.py` | sổ tài khoản Gemini · điều phối nhiều tài khoản/luồng · phát hiện cửa sổ treo |
 | `ui/index.html` | giao diện |
 
 ## Lưu ý

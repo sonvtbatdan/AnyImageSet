@@ -19,6 +19,10 @@ spec.json:
     retries    số vòng tạo lại phần thiếu (mặc định 2)
     login_timeout_s   chờ bạn đăng nhập Gemini (mặc định 600)
     exit_when_done    thoát app khi xong (mặc định true)
+    output_dir        thư mục GỐC lưu ảnh (mặc định: cài đặt của hồ sơ) — bộ điều phối nhiều tài khoản (multi.py) đặt chung cho mọi luồng
+    accounts          [id tài khoản]: từ 2 tài khoản trở lên thì `main.py --batch` chạy multi.py (nhiều luồng, mỗi tài khoản một ImageSet)
+    queue_dir, lane_id   CHẾ ĐỘ KÉO VIỆC (do multi.py đặt cho từng luồng): thay vì tự tạo hết `objects`, luồng này lần lượt LẤY từng object từ hàng đợi
+                      chung `queue_dir` (xem workqueue.py) cho tới khi hết — luồng nhanh làm nhiều hơn; hết hạn mức thì trả phiếu lại, thoát mã 3
     ready_timeout_s / settle_s   chờ sẵn sàng tối đa (mặc định 180s) / đợi ổn định sau khi sẵn sàng (mặc định 4s)
 
 status_path (ghi nguyên tử, cập nhật ~1s/lần):
@@ -54,6 +58,9 @@ class BatchRunner:
         self.sleep = sleep
         self.exit_fn = exit_fn
         self.status_path = Path(spec["status_path"])
+        if spec.get("output_dir"):
+            from core_gemini import set_output_dir
+            set_output_dir(spec["output_dir"])
         self.out_dir_for_set = out_dir_for_set or self._default_out_dir
         self.set_id = None
         self.names = [o["name"].strip() for o in spec.get("objects", [])]
@@ -190,6 +197,7 @@ class BatchRunner:
                 info = {}
             if info.get("logged_in"):
                 self.engine.logged_in = True
+                _write_login(True)
                 try:
                     self.engine.hide_gemini()
                 except Exception:  # noqa: BLE001
@@ -269,6 +277,56 @@ class BatchRunner:
             if idle >= IDLE_CONFIRM:
                 return "ok"
 
+    def _new_file(self, obj, since):
+        """Ảnh của object được tạo từ `since` (giây) trở đi (mới nhất), hoặc None."""
+        files = [Path(f) for f in (obj or {}).get("files", []) if Path(f).exists() and Path(f).stat().st_mtime >= since - 0.05]
+        return max(files, key=lambda p: p.stat().st_mtime) if files else None
+
+    def run_pull(self):
+        """Kéo việc từ hàng đợi chung: lấy phiếu → tạo ảnh object đó (luôn tạo MỚI) → ghi done/fail → lấy phiếu tiếp; hết việc thì thoát.
+        Hết hạn mức: trả phiếu đang làm về hàng đợi cho luồng khác rồi thoát mã 3."""
+        import workqueue as WQ
+        q = WQ.WorkQueue(self.spec["queue_dir"])
+        lane = str(self.spec.get("lane_id") or "main")
+        made = 0
+        self.round = 1
+        self.write("running", "Sẵn sàng nhận việc từ hàng đợi chung…")
+        while not q.is_closed():
+            t = q.claim(lane)
+            if t is None:
+                if q.resolved() or q.stuck(lane):
+                    break
+                self.write("running", f"Chờ việc từ hàng đợi chung… (đã tạo {made})")
+                self.sleep(2.0)
+                continue
+            if t.get("obj"):                                  # phiếu thêm giữa chừng (cảnh sửa/vẽ lại): nạp prompt + ảnh tham khảo mới trước khi vẽ
+                self.store.import_objects(self.set_id, [t["obj"]], on_duplicate="overwrite")
+                self.spec["objects"] = [o for o in self.spec["objects"] if (o.get("name") or "").strip() != t["name"]] + [t["obj"]]
+                self.attach_subject_refs()
+            obj = self._by_name().get(t["name"])
+            if obj is None:
+                q.fail(t, "không có object này trong Set")
+                continue
+            t0 = time.time()
+            err = self.engine.enqueue(self.set_id, [obj["id"]])
+            if err:
+                q.fail(t, err)
+                continue
+            self.write("running", f"Đang tạo {t['name']} (đã tạo {made})")
+            outcome = self.run_round([obj["id"]])
+            if outcome != "ok":
+                q.release(t)
+                if outcome == "quota":
+                    return self.finish("quota", f"Gemini báo hết hạn mức tạo ảnh (đã tạo {made}) — phiếu '{t['name']}' đã trả lại cho luồng khác.", 3)
+                return self.finish("error", "Bị dừng giữa chừng.", 1)
+            f = self._new_file(self._by_name().get(t["name"]), t0)
+            if f:
+                q.done(t, f)
+                made += 1
+            else:
+                q.fail(t, "Gemini không trả ảnh cho object này")
+        return self.finish("done", f"Hàng đợi đã hết — luồng này tạo {made} ảnh.", 0)
+
     def run(self):
         try:
             self.write("starting", "Đang khởi động Gemini…")
@@ -279,6 +337,8 @@ class BatchRunner:
             res = self.prepare_set()
             self.write("running", f"Đã nạp {len(self.names)} cảnh vào Set '{self.spec['set_name']}' "
                                   f"(thêm {res['added']}, cập nhật {res['updated']}).")
+            if self.spec.get("queue_dir"):
+                return self.run_pull()
             retries = int(self.spec.get("retries", 2))
             names = None
             for self.round in range(1, retries + 2):
@@ -303,6 +363,14 @@ class BatchRunner:
         except Exception as exc:  # noqa: BLE001 - mọi lỗi lạ phải thành trạng thái đọc được
             self.errors.append(f"{type(exc).__name__}: {exc}")
             return self.finish("error", f"Lỗi: {exc}", 1)
+
+
+def _write_login(ok: bool):
+    try:
+        import accounts
+        accounts.write_login_state(ok)
+    except Exception:  # noqa: BLE001 - ghi trạng thái chỉ để hiển thị, không được làm hỏng batch
+        pass
 
 
 def round_zero(round_no):

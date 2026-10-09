@@ -161,6 +161,8 @@ class Engine:
         self._lock = threading.Lock()
         self._current_key = None           # (set_id, obj_id) đang chạy
         self._queued_keys = []
+        # Tạo ảnh NHIỀU TÀI KHOẢN từ giao diện (main.Api): {"set_id", "waiting": [[set_id, obj_id]...]} khi đang chạy, None khi không.
+        self.multi = None
         # {obj_id: [{'label','kind','desc','images':[đường dẫn]}]} do batch.py gắn: nhân vật/bối cảnh nào xuất hiện trong ảnh nào.
         # Giao diện thường không dùng (rỗng) nên cách tạo ảnh cũ không đổi.
         self.subject_refs = {}
@@ -182,14 +184,16 @@ class Engine:
     def snapshot(self):
         with self._lock:
             events, self.events = self.events, []
+        m = self.multi
         return {
-            "busy": self.busy,
+            "busy": self.busy or bool(m),
+            "multi": bool(m),
             "paused": not self.resume_event.is_set(),
             "status": self.status,
             "progress": self.progress,
-            "queued": self.job_queue.qsize(),
+            "queued": self.job_queue.qsize() + (len(m["waiting"]) if m else 0),
             "running": list(self._current_key) if self._current_key else None,
-            "waiting": [list(k) for k in self._queued_keys],
+            "waiting": [list(k) for k in self._queued_keys] + (list(m["waiting"]) if m else []),
             "logged_in": self.logged_in,
             "gemini_visible": self.gemini_visible,
             "rev": self.rev,
@@ -207,6 +211,11 @@ class Engine:
             return
         info = self.driver.check_login()
         self.logged_in = bool(info.get("logged_in"))
+        try:
+            import accounts
+            accounts.write_login_state(self.logged_in)
+        except Exception:  # noqa: BLE001
+            pass
         if self.logged_in:
             self.hide_gemini()
             self.set_status("Đã đăng nhập Gemini. Chọn set rồi tick object để tạo ảnh.")

@@ -86,6 +86,7 @@ class Api:
         self._store = store
         self._main = main_window_ref      # list 1 phần tử, điền sau khi tạo cửa sổ
         self._engine = None
+        self._multi_run = None             # MultiRunner đang chạy (tạo ảnh nhiều tài khoản từ giao diện) hoặc None — tên có gạch dưới: pywebview không đi sâu
         self._thumb_cache = {}
         self._thumb_lock = threading.Lock()
 
@@ -333,12 +334,135 @@ class Api:
     def generate(self, set_id, obj_ids):
         if not self._engine:
             return {"ok": False, "error": "Engine chưa sẵn sàng."}
+        if self._multi_run is not None:
+            return {"ok": False, "error": "Đang tạo ảnh nhiều tài khoản — bấm Dừng hoặc chờ xong."}
+        import accounts
+        accts = accounts.enabled()
+        if len(accts) >= 2 and len(obj_ids) >= 2:
+            return self._generate_multi(set_id, obj_ids, accts)
         err = self._engine.enqueue(set_id, obj_ids)
         return {"ok": not err, "error": err}
 
     def stop(self):
+        if self._multi_run is not None:
+            self._multi_run.cancel()
         if self._engine:
             self._engine.stop()
+
+    # --------------------------------------------- tạo ảnh NHIỀU TÀI KHOẢN (mỗi tài khoản một luồng; xem multi.py)
+    def _generate_multi(self, set_id, obj_ids, accts):
+        import multi
+        eng, store = self._engine, self._store
+        s = store.get_set(set_id)
+        if not s:
+            return {"ok": False, "error": "Chưa chọn set."}
+        objs = [o for o in s["objects"] if o["id"] in set(obj_ids)]
+        if not objs:
+            return {"ok": False, "error": "Tick ít nhất 1 object."}
+        empty = [o["name"] for o in objs if not o["prompt"].strip()]
+        if empty:
+            return {"ok": False, "error": "Object chưa có prompt: " + ", ".join(empty[:5])}
+        ref = s.get("style_ref") if (s.get("use_ref") and s.get("style_ref") and Path(s["style_ref"]).exists()) else ""
+        names = [o["name"].strip() for o in objs]
+        by_name = {o["name"].strip(): o["id"] for o in objs}
+        status = core.DATA_DIR / ".multi" / f"{set_id}.status.json"
+        spec = {"set_name": s["name"], "style": s.get("style", ""), "ratio": s.get("ratio", "16:9"), "prefix": s.get("prefix", ""),
+                "suffix": s.get("suffix", ""), "style_ref": ref, "objects": [{"name": o["name"].strip(), "prompt": o["prompt"]} for o in objs],
+                "status_path": str(status), "output_dir": str(get_output_dir()),
+                "accounts": [a["id"] for a in accts]}
+        runner = multi.MultiRunner(spec, accts, on_update=lambda d: self._multi_update(set_id, by_name, names, d))
+
+        def spawn(lane, spec_path):
+            if lane.id == "main":            # tài khoản chính = chính cửa sổ Gemini của giao diện này: chạy ngay trong Engine hiện có
+                shard = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+                return multi.LocalProc(eng, store, set_id, shard["queue_dir"], shard["lane_id"], shard["status_path"])
+            return runner._spawn_real(lane, spec_path)
+        runner.spawn = spawn
+        self._multi_run = runner
+        eng.multi = {"set_id": set_id, "waiting": [[set_id, i] for i in by_name.values()]}
+        eng.set_status(f"Tạo ảnh bằng {len(accts)} tài khoản Gemini song song…")
+
+        def work():
+            code = 1
+            try:
+                code = runner.run()
+            finally:
+                data = multi.read_status(status) or {}
+                n, total = len(runner.files), len(names)
+                if code == 0:
+                    eng.emit("toast", f"Đã tạo đủ {n}/{total} ảnh", f"bằng {len(accts)} tài khoản song song")
+                elif code == 3:
+                    eng.emit("warn", "Hết hạn mức ở mọi tài khoản", (data.get("message") or "")[:600])
+                elif runner.cancelled:
+                    eng.emit("toast", "Đã dừng", f"đã có {n}/{total} ảnh")
+                else:
+                    eng.emit("warn", f"Còn thiếu {total - n} ảnh", (data.get("message") or "")[:600])
+                eng.set_status(f"Xong lượt nhiều tài khoản: {n}/{total} ảnh.")
+                eng.set_progress("")
+                eng.rev += 1
+                self._multi_run = None             # dọn trạng thái SAU CÙNG (sau khi đã phát thông báo): giao diện thấy 'hết bận' đồng thời với thông báo
+                eng.multi = None
+        threading.Thread(target=work, daemon=True, name="multi-run").start()
+        return {"ok": True, "error": ""}
+
+    def _multi_update(self, set_id, by_name, names, data):
+        """Mỗi ~1s từ MultiRunner: nạp ảnh mới vào Set của giao diện, cập nhật thanh trạng thái + danh sách 'đang chờ'."""
+        eng, store = self._engine, self._store
+        added = False
+        s = store.get_set(set_id)
+        have = {o["name"].strip(): o for o in (s or {"objects": []})["objects"]}
+        for name, path in (data.get("files") or {}).items():
+            o = have.get(name.strip())
+            if o and str(path) not in o.get("files", []):
+                store.add_file(set_id, o["id"], path)
+                added = True
+        if added:
+            eng.rev += 1
+        if eng.multi is not None:
+            eng.multi["waiting"] = [[set_id, by_name[n]] for n in data.get("missing", []) if n in by_name]
+        eng.set_progress(f"{data.get('done', 0)}/{data.get('total', len(names))} ảnh · {len(data.get('lanes', []))} luồng")
+        eng.set_status(data.get("message", ""))
+
+    # ----------------------------------------------------- tài khoản Gemini (nhiều luồng)
+    def accounts_list(self):
+        import accounts
+        return {"accounts": accounts.summary(), "enabled": len(accounts.enabled())}
+
+    def account_add(self, label="", email=""):
+        import accounts
+        accounts.add(label, email)
+        return self.accounts_list()
+
+    def account_update(self, acc_id, fields):
+        import accounts
+        try:
+            accounts.update(acc_id, **{k: v for k, v in (fields or {}).items() if k in ("label", "email", "enabled")})
+        except KeyError:
+            return {"error": "Không thấy tài khoản này."}
+        return self.accounts_list()
+
+    def account_remove(self, acc_id):
+        import accounts
+        if self._multi_run is not None:
+            return {"error": "Đang tạo ảnh nhiều tài khoản — dừng rồi hãy xoá tài khoản."}
+        try:
+            accounts.remove(acc_id)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        return self.accounts_list()
+
+    def account_login(self, acc_id):
+        """Tài khoản chính = cửa sổ Gemini của chính giao diện này (hiện lên); tài khoản khác = mở cửa sổ đăng nhập riêng (--login)."""
+        import accounts
+        import multi
+        if not accounts.get(acc_id):
+            return {"error": "Không thấy tài khoản này."}
+        if acc_id == accounts.MAIN_ID:
+            if self._engine:
+                self._engine.show_gemini()
+            return {"ok": True, "how": "main"}
+        subprocess.Popen(multi.login_command(acc_id), cwd=str(core.APP_DIR), close_fds=True)
+        return {"ok": True, "how": "window"}
 
     def resume(self):
         if self._engine:
@@ -424,7 +548,61 @@ def _start_batch(api):
         os._exit(1)
 
 
+def _login_mode():
+    """`main.py --login [--profile x]`: CHỈ mở cửa sổ Gemini của hồ sơ để bạn đăng nhập tài khoản Google (phiên được nhớ trong hồ sơ).
+    Đóng cửa sổ là xong. Tự kiểm tra đăng nhập định kỳ và ghi login.json để nơi khác biết tài khoản đã đăng nhập chưa."""
+    import accounts
+    core.STORAGE_DIR.mkdir(exist_ok=True)
+    core.harden_session_store(core.STORAGE_DIR)
+    win = webview.create_window(f"Đăng nhập Gemini{core.PROFILE_TAG}", url=GEMINI_URL, width=1100, height=850)
+    win.events.closed += lambda: os._exit(0)
+
+    def watch():
+        time.sleep(6)
+        drv = GeminiDriver(win)
+        while True:
+            try:
+                accounts.write_login_state(bool(drv.check_login().get("logged_in")))
+            except Exception:  # noqa: BLE001 - trang đang nạp/chuyển hướng
+                pass
+            time.sleep(3)
+
+    webview.start(watch, private_mode=False, storage_path=str(core.STORAGE_DIR), gui="edgechromium")
+
+
+def _multi_mode():
+    """`main.py --batch spec.json` mà spec có từ 2 tài khoản trở lên → tiến trình ĐIỀU PHỐI (không cửa sổ): xem multi.py."""
+    import multi
+    code = 1
+    try:
+        code = multi.run_from_spec(BATCH_SPEC_PATH)
+    except Exception as exc:  # noqa: BLE001
+        msg = f"Không chạy được batch nhiều tài khoản: {exc}"
+        try:
+            with open(core.APP_DIR / "app_debug.log", "a", encoding="utf-8") as fh:
+                fh.write(f"[batch] {msg}\n")
+            raw = json.loads(Path(BATCH_SPEC_PATH).read_text(encoding="utf-8-sig"))
+            Path(raw["status_path"]).write_text(
+                json.dumps({"state": "error", "message": msg, "updated": time.time(), "pid": os.getpid()}, ensure_ascii=False), encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
+    os._exit(code)
+
+
+def _is_multi_spec() -> bool:
+    if not BATCH_SPEC_PATH:
+        return False
+    try:
+        return len(json.loads(Path(BATCH_SPEC_PATH).read_text(encoding="utf-8-sig")).get("accounts") or []) >= 2
+    except (OSError, ValueError):
+        return False
+
+
 def main():
+    if "--login" in sys.argv:
+        return _login_mode()
+    if _is_multi_spec():
+        return _multi_mode()
     core.wipe_session_if_requested()
     core.STORAGE_DIR.mkdir(exist_ok=True)
     core.harden_session_store(core.STORAGE_DIR)

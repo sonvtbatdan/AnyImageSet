@@ -78,8 +78,15 @@ class FakeDriver:
         pasted.append("NEW_CHAT")
         return {"ok": True}
 
+    cdp_ok = True                                   # False = giả lập backend không có DevTools → dùng đường dự phòng (phím OS)
+
     def focus_input(self):
         return {"ok": True}
+
+    def paste_cdp(self):
+        if FakeDriver.cdp_ok:
+            pasted.append("CDP_PASTE")
+        return FakeDriver.cdp_ok
 
     def ask_image(self, prompt, **kw):
         prompts_sent.append(prompt)
@@ -89,7 +96,7 @@ class FakeDriver:
 core.set_clipboard_image = lambda im: (pasted.append(("IMG", im.size, im.getpixel((0, 0)))) or True)
 core.gemini_hwnd = lambda: 1
 core.raise_gemini_window = lambda: pasted.append("RAISE_GEMINI")
-core.send_ctrl_v = lambda: pasted.append("CTRL_V")
+core.send_ctrl_v = lambda: (pasted.append("CTRL_V") or True)
 core.raise_window_by_title = lambda t: pasted.append("RAISE_MAIN")      # KHÔNG được gọi khi trả focus về cửa sổ người dùng được
 core.foreground_hwnd = lambda: 4242
 restored = []
@@ -127,9 +134,23 @@ eng._ask_image("PROMPT", label="t", ref_image=job.ref_image, extra_images=job.su
 imgs = [x for x in pasted if isinstance(x, tuple)]
 check([x[2] for x in imgs] == [(0, 0, 255), (200, 0, 0), (180, 0, 0), (250, 220, 0)],
       "thứ tự dán: ảnh style → Horus (2 ảnh) → Emperor")
-check(pasted.count("CTRL_V") == 4 and pasted[0] == "NEW_CHAT", "mỗi ảnh một lần Ctrl+V, chat mới trước tiên")
+check(pasted.count("CDP_PASTE") == 4 and pasted[0] == "NEW_CHAT", "mỗi ảnh một lần dán qua DevTools (CDP), chat mới trước tiên")
+check("CTRL_V" not in pasted and "RAISE_GEMINI" not in pasted and "RAISE_MAIN" not in pasted and restored == [],
+      "đường CDP KHÔNG đụng tới cửa sổ nào: không phím OS, không nâng/đổi focus cửa sổ")
+
+# đường dự phòng (backend không có CDP): mượn foreground MỘT lần cho cả 4 ảnh rồi trả focus
+FakeDriver.cdp_ok = False
+pasted.clear()
+eng._ask_image("PROMPT", label="t", ref_image=job.ref_image, extra_images=job.subject_images())
+check(pasted.count("CTRL_V") == 4 and pasted[0] == "NEW_CHAT", "dự phòng: mỗi ảnh một lần Ctrl+V")
 check(pasted.count("RAISE_GEMINI") == 1 and "RAISE_MAIN" not in pasted and restored == [4242],
-      "4 ảnh dán trong MỘT lần mượn cửa sổ Gemini, rồi trả focus về cửa sổ người dùng (không kéo ImageSet lên trên)")
+      "dự phòng: 4 ảnh dán trong MỘT lần mượn cửa sổ Gemini, rồi trả focus về cửa sổ người dùng (không kéo ImageSet lên trên)")
+real_send = core.send_ctrl_v
+core.send_ctrl_v = lambda: False                                # Gemini không thành foreground → TUYỆT ĐỐI không dán nhầm app khác
+pasted.clear()
+res = eng._paste_ref_images(job.subject_images()[:1])
+check(res == {"ok": False, "error": "GEMINI_NOT_FOREGROUND"}, f"dự phòng: Gemini không foreground → báo lỗi, không dán bừa: {res}")
+core.send_ctrl_v = real_send
 pasted.clear()
 eng._ask_image("PROMPT", label="t")
 check(not [x for x in pasted if isinstance(x, tuple)], "object không có ảnh nào -> không dán gì (như cũ)")
@@ -138,7 +159,8 @@ check(not pasted or "RAISE_GEMINI" not in pasted, "không có ảnh nào -> khô
 core.restore_foreground = lambda h: False                       # không trả được focus -> lùi về cách cũ (đưa ImageSet lên)
 pasted.clear()
 eng._ask_image("PROMPT", label="t", extra_images=job.subject_images()[:1])
-check("RAISE_MAIN" in pasted, "không trả được focus thì lùi về raise cửa sổ ImageSet")
+check("RAISE_MAIN" in pasted, "dự phòng: không trả được focus thì lùi về raise cửa sổ ImageSet")
+FakeDriver.cdp_ok = True
 
 # ---------------------------------------------------------------- batch ghi file trạng thái khi bị khoá
 import os  # noqa: E402

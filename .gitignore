@@ -17,3 +17,9 @@ tools/*.exe
 # Backup cục bộ
 .backup_*/
 .webview_data/
+
+# Tài khoản Gemini (nhiều luồng): sổ tài khoản, trạng thái đăng nhập, hồ sơ phụ (phiên đăng nhập + dữ liệu)
+accounts.json
+login.json
+profiles/
+.webview_data_*/
