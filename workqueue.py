@@ -35,6 +35,7 @@ class WorkQueue:
         for d in DIRS:
             (self.root / d).mkdir(parents=True, exist_ok=True)
         self.max_attempts = int((self._read(self.root / "meta.json") or {}).get("max_attempts", 2))
+        self._file_cache = {}
 
     @classmethod
     def create(cls, root, names: list, max_attempts: int = 2) -> "WorkQueue":
@@ -70,27 +71,38 @@ class WorkQueue:
                 time.sleep(0.02)
         os.replace(tmp, path)
 
+    def _cached_read(self, path: Path):
+        key = str(path)
+        hit = self._file_cache.get(key)
+        if hit is not None:
+            return hit
+        data = self._read(path)
+        if data is not None:
+            self._file_cache[key] = data
+        return data
+
     def _scan(self):
         """(phiếu {số: tên}, khoá {(số, lượt): lane}, kết thúc {(số, lượt): entry}, xong {số: entry}) — một lần quét thư mục."""
         tickets = {}
         for f in (self.root / "tickets").glob("*.json"):
-            d = self._read(f)
+            d = self._cached_read(f)
             if d:
                 tickets[f.stem] = d["name"]
         claims = {}
         for f in (self.root / "claims").glob("*.json"):
             seq, _, g = f.stem.partition(".")
-            d = self._read(f)
-            claims[(seq, int(g))] = (d or {}).get("lane", "?")
+            d = self._cached_read(f)
+            if d:
+                claims[(seq, int(g))] = d.get("lane", "?")
         retired = {}
         for f in (self.root / "retired").glob("*.json"):
             seq, _, g = f.stem.partition(".")
-            d = self._read(f)
+            d = self._cached_read(f)
             if d:
                 retired[(seq, int(g))] = d
         done = {}
         for f in (self.root / "done").glob("*.json"):
-            d = self._read(f)
+            d = self._cached_read(f)
             if d:
                 done[f.stem] = d
         return tickets, claims, retired, done

@@ -661,5 +661,20 @@ check(len(dn) == 8 and sum(e["name"] not in ("scene_001", "scene_099") for e in 
       "5 cảnh còn lại chỉ làm đúng 1 lần, việc đang làm không bị huỷ")
 
 
+# 15) Ảnh ĐÃ CÓ trong thư mục Set không bị vẽ lại (trừ cái nằm trong `redo`)
+set_mode(main={"delay": 0.05}, a2={"delay": 0.05})
+clear()
+spec = make_spec("p15", 5, redo=["scene_002"])
+sd = TMP / "out" / "Set p15"
+sd.mkdir(parents=True, exist_ok=True)
+for n in ("scene_001", "scene_002", "scene_003"):
+    (sd / f"{n}_20260101_000000.png").write_bytes(b"x")
+rr = M.MultiRunner(spec, M.load_accounts(["main", "a2"]), spawn=spawn, hung_probe=lambda tag: (0, 0))
+code = rr.run()
+st = json.loads(Path(spec["status_path"]).read_text(encoding="utf-8"))
+made = sorted(e["name"] for e in events() if e["kind"] == "done")
+check(code == 0 and st["total"] == 5 and st["done"] == 5, f"xong 5/5 (3 ảnh có sẵn tính là xong): code={code} done={st['done']}")
+check(made == ["scene_002", "scene_004", "scene_005"], f"chỉ vẽ cảnh thiếu + cảnh trong redo, không vẽ lại 001/003: {made}")
+
 print("\nTẤT CẢ ĐẠT" if ok else "\nCÓ LỖI", flush=True)
 os._exit(0 if ok else 1)

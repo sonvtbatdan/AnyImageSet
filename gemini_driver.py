@@ -15,6 +15,12 @@ tiếng Việt, tài khoản đã đăng nhập):
   - trả lời xong: .markdown có aria-busy="false"
   - ảnh tạo ra  : <generated-image> img  (src là blob:)
   - nút tải full-res: <download-generated-image-button>
+  - ảnh GIF (Gemini Omni, 11/2026): <generated-video> img.gif-image (src blob:, bản xem trước 640x360),
+    nút tải là <gem-icon-button fonticonname="download"> button[aria-label="Tải ảnh GIF xuống"] NẰM TRONG
+    <generated-video>, chỉ hiện khi rê chuột (opacity 0 nhưng vẫn bấm được). Không có <download-generated-image-button>.
+    blob: của GIF KHÔNG đọc lại được bằng XHR/fetch (Failed to load) — bytes GIF chỉ lấy được qua nút tải.
+    Tạo GIF là ĐỒNG BỘ như ảnh: .markdown aria-busy="true" tới lúc GIF hiện (~30-40s), không có pha "đang tạo" riêng.
+    Chỉ cần ghi "Create a GIF." trong prompt, không phải chọn menu. Tỉ lệ khung hình trong prompt bị bỏ qua (luôn 16:9).
 """
 
 import base64
@@ -104,7 +110,101 @@ def _parse(result):
 # ---------------------------------------------------------------- JS snippets
 
 COUNT_RESPONSES_JS = "document.querySelectorAll('model-response').length"
-COUNT_DOWNLOAD_JS = "document.querySelectorAll('download-generated-image-button').length"
+MEDIA_IMAGE = "image"
+MEDIA_GIF = "gif"
+
+# Ảnh kết quả theo loại: ảnh tĩnh nằm trong <generated-image>, GIF nằm trong <generated-video>.
+_MEDIA_IMG_SEL = {MEDIA_IMAGE: "generated-image img", MEDIA_GIF: "generated-video img"}
+
+# Tìm các NÚT TẢI theo loại (biểu thức JS trả mảng phần tử, phần tử cuối = câu trả lời mới nhất).
+#   image: component <download-generated-image-button> (thẻ bọc — click_download tự đi xuống thẻ bấm được)
+#   gif  : button trong <generated-video> có nhãn tải xuống ("Tải ảnh GIF xuống" / "Download GIF"); dự phòng theo icon download.
+_DL_FIND = {
+    MEDIA_IMAGE: "[...document.querySelectorAll('download-generated-image-button')]",
+    MEDIA_GIF: ("[...document.querySelectorAll('generated-video')].map(v => "
+                "[...v.querySelectorAll('button[aria-label]')].find(b => /download|t\\u1ea3i/i.test(b.getAttribute('aria-label') || ''))"
+                " || v.querySelector('gem-icon-button[fonticonname=\"download\"] button')).filter(Boolean)"),
+}
+
+
+# Chẩn đoán: mọi phần tử bấm được/nhãn nằm trong (hoặc quanh) ảnh tĩnh mới nhất, và mọi phần tử nhắc tới "gif" ở bất kỳ đâu trong câu trả lời cuối.
+PROBE_GIF_BUTTON_JS = """
+(() => {
+  const resp = [...document.querySelectorAll('model-response')].pop();
+  if (!resp) return JSON.stringify({ok:false, error:'NO_RESPONSE'});
+  const desc = (e) => ({tag: e.tagName.toLowerCase(), cls: (e.className && e.className.baseVal === undefined ? String(e.className) : '').slice(0, 80),
+    aria: e.getAttribute('aria-label') || e.getAttribute('arialabel') || '', icon: e.getAttribute('fonticonname') || '',
+    tid: e.getAttribute('data-test-id') || '', tip: e.getAttribute('mattooltip') || e.getAttribute('title') || '',
+    text: (e.innerText || '').trim().slice(0, 40), vis: !!(e.offsetWidth || e.offsetHeight), r: (() => { const b = e.getBoundingClientRect(); return [Math.round(b.x), Math.round(b.y), Math.round(b.width), Math.round(b.height)]; })()});
+  const img = resp.querySelector('generated-image');
+  const out = {ok:true, hasImage: !!img, imgTag: img ? img.tagName : null, buttons: [], gifish: [], overlay: []};
+  const sel = 'button, a, [role="button"], gem-icon-button, mat-icon, [mattooltip], [aria-label], [arialabel]';
+  (img || resp).querySelectorAll(sel).forEach(e => out.buttons.push(desc(e)));
+  resp.querySelectorAll('*').forEach(e => {
+    const blob = [e.getAttribute('aria-label'), e.getAttribute('arialabel'), e.getAttribute('mattooltip'), e.getAttribute('title'), e.getAttribute('fonticonname'),
+                  e.children.length === 0 ? e.textContent : ''].join(' ');
+    if (/gif|animat|chuyển động|động/i.test(blob)) out.gifish.push(desc(e));
+  });
+  if (img) { let p = img.parentElement; for (let i = 0; p && i < 4; i++, p = p.parentElement) out.overlay.push(p.tagName.toLowerCase() + '.' + String(p.className).slice(0, 60)); }
+  out.buttons = out.buttons.slice(0, 60); out.gifish = out.gifish.slice(0, 30);
+  return JSON.stringify(out);
+})()
+"""
+
+
+# Nút "Tạo ảnh động" nằm trên ảnh tĩnh (gem-icon-button.animate-play-button > button[aria-label]); chỉ hiện khi rê chuột nhưng vẫn bấm được.
+CLICK_ANIMATE_JS = """
+(() => {
+__FIRE__
+  const imgs = [...document.querySelectorAll('model-response generated-image')];
+  const gi = imgs[imgs.length - 1];
+  if (!gi) return JSON.stringify({ok:false, error:'NO_STILL_IMAGE'});
+  const b = gi.querySelector('.animate-play-button button') || gi.querySelector('button[aria-label*="ảnh động"]');
+  if (!b) return JSON.stringify({ok:false, error:'NO_ANIMATE_BUTTON'});
+  b.scrollIntoView({block:'center', behavior:'instant'});
+  fireClick(b);
+  return JSON.stringify({ok:true, label: b.getAttribute('aria-label')});
+})()
+"""
+
+# Sau khi bấm: có <generated-video> chưa, lớp phủ (menu/hộp thoại) đang hiện gì, tiến độ/chữ trả lời.
+PROBE_AFTER_ANIMATE_JS = """
+(() => {
+  const resp = [...document.querySelectorAll('model-response')].pop();
+  const vids = resp ? [...resp.querySelectorAll('generated-video')] : [];
+  const gifImg = vids.map(v => v.querySelector('img')).filter(i => i && i.naturalWidth > 0);
+  const ov = [...document.querySelectorAll('.cdk-overlay-container *')].filter(e => e.children.length === 0 && (e.innerText || '').trim())
+    .map(e => e.tagName.toLowerCase() + ':' + e.innerText.trim().slice(0, 60)).slice(0, 15);
+  const kids = resp ? [...resp.querySelectorAll('generated-image, generated-video, [role="progressbar"], mat-progress-spinner, .loading, [class*="shimmer"], [class*="loading"]')]
+    .map(e => e.tagName.toLowerCase() + '.' + String(e.className).slice(0, 40)).slice(0, 12) : [];
+  const dl = vids.length ? [...vids[vids.length - 1].querySelectorAll('button[aria-label]')].map(b => b.getAttribute('aria-label')) : [];
+  const md = resp ? resp.querySelector('.markdown') : null;
+  return JSON.stringify({gifReady: gifImg.length > 0, videos: vids.length, w: gifImg[0] ? gifImg[0].naturalWidth : 0, h: gifImg[0] ? gifImg[0].naturalHeight : 0,
+    busy: md ? md.getAttribute('aria-busy') : null, overlay: ov, kids: kids, dl: dl, text: resp ? (resp.innerText || '').trim().slice(0, 160) : ''});
+})()
+"""
+
+
+# Trạng thái chờ GIF sau khi bấm "Tạo ảnh động": số GIF đã nạp (cả trang), cờ bận và chữ của câu trả lời cuối.
+ANIMATE_STATE_JS = """
+(() => {
+  const gifs = [...document.querySelectorAll('generated-video img')].filter(i => i.naturalWidth > 0).length;
+  const resp = [...document.querySelectorAll('model-response')].pop();
+  const md = resp ? resp.querySelector('.markdown') : null;
+  return JSON.stringify({gifs: gifs, busy: md ? md.getAttribute('aria-busy') : null, text: resp ? (resp.innerText || '').trim().slice(0, 300) : ''});
+})()
+"""
+
+
+def _media(media):
+    return media if media in _MEDIA_IMG_SEL else MEDIA_IMAGE
+
+
+def count_download_js(media=MEDIA_IMAGE):
+    return f"{_DL_FIND[_media(media)]}.length"
+
+
+COUNT_DOWNLOAD_JS = count_download_js(MEDIA_IMAGE)
 
 FILL_JS = """
 (() => {
@@ -162,6 +262,8 @@ STATE_JS = """
         info.text = ((mc || last).innerText || '').trim();
         info.images = last.querySelectorAll('generated-image img').length;
         info.has_download = last.querySelectorAll('download-generated-image-button').length;
+        // GIF: chỉ đếm khi bản xem trước đã nạp (naturalWidth > 0) — <generated-video> có mặt trước khi GIF hiện.
+        info.gifs = Array.from(last.querySelectorAll('generated-video img')).filter(i => i.naturalWidth > 0).length;
     }
     return JSON.stringify(info);
 })()
@@ -178,7 +280,7 @@ GRAB_IMAGE_JS = """
     const responses = document.querySelectorAll('model-response');
     const last = responses[responses.length - 1];
     if (!last) return JSON.stringify({ok:false, error:'NO_RESPONSE'});
-    const imgs = last.querySelectorAll('generated-image img');
+    const imgs = last.querySelectorAll(%s);
     if (!imgs.length) return JSON.stringify({ok:false, error:'NO_IMAGE'});
     const img = imgs[%d] || imgs[imgs.length - 1];
     if (!img.naturalWidth) return JSON.stringify({ok:false, error:'IMAGE_NOT_LOADED'});
@@ -213,6 +315,131 @@ _FIRE_CLICK_JS = """
         }
     };
 """
+CLICK_ANIMATE_JS = CLICK_ANIMATE_JS.replace("__FIRE__", _FIRE_CLICK_JS)
+
+# Dò/bấm giao diện theo chữ (menu "+" -> "Tạo hình ảnh" -> định dạng GIF): liệt kê phần tử bấm được ở ô soạn thảo + lớp phủ, hoặc bấm phần tử khớp regex.
+_UI_COMMON_JS = """
+  const vis = e => !!(e.offsetWidth || e.offsetHeight);
+  const SEL = 'button, [role="button"], [role="menuitem"], [role="option"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="radio"], [role="tab"], mat-option, [mat-menu-item], gem-icon-button, a';
+  const d = e => { const b = e.getBoundingClientRect(); return {tag: e.tagName.toLowerCase(), aria: e.getAttribute('aria-label') || '', icon: e.getAttribute('fonticonname') || (e.querySelector('mat-icon') ? e.querySelector('mat-icon').getAttribute('fonticon') || e.querySelector('mat-icon').textContent.trim() : ''),
+    tid: e.getAttribute('data-test-id') || '', role: e.getAttribute('role') || '', text: (e.innerText || '').trim().slice(0, 50), on: e.getAttribute('aria-checked') || e.getAttribute('aria-selected') || e.getAttribute('aria-pressed') || '',
+    r: [Math.round(b.x), Math.round(b.y), Math.round(b.width), Math.round(b.height)]}; };
+  const composer = () => document.querySelector('rich-textarea') ? document.body : null;
+  const pool = (scope) => {
+    const ov = [...document.querySelectorAll('.cdk-overlay-container *')].filter(e => e.matches(SEL));
+    const cp = [...document.querySelectorAll('*')].filter(e => e.matches(SEL) && !e.closest('model-response, .cdk-overlay-container') && !/^(Lựa chọn khác cho|Hiện thêm|Bật.tắt|Đóng thanh|Tìm kiếm)/.test(e.getAttribute('aria-label') || '') && e.getBoundingClientRect().y > 80);
+    return (scope === 'overlay' ? ov : scope === 'composer' ? cp : ov.concat(cp)).filter(vis);
+  };
+"""
+UI_DUMP_JS = "(() => {" + _UI_COMMON_JS + """
+  const chips = composer() ? [...composer().querySelectorAll('[class*="chip"], [class*="tool"], [class*="toolbox"]')].filter(vis).map(e => e.tagName.toLowerCase() + ':' + (e.innerText || '').trim().slice(0, 40)).slice(0, 10) : [];
+  return JSON.stringify({overlay: pool('overlay').map(d), composer: pool('composer').map(d), chips: chips, dbg: {h: window.innerHeight, w: window.innerWidth, btn: document.querySelectorAll('button').length, vbtn: [...document.querySelectorAll('button')].filter(vis).length, url: location.pathname, conv: [...document.querySelectorAll('user-query, model-response')].map(e => e.tagName.toLowerCase() + ': ' + (e.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 400) + ' [' + [...e.querySelectorAll('generated-image, generated-video, img')].map(x => x.tagName.toLowerCase()).slice(0, 6).join(',') + ']').slice(0, 6), all: [...document.querySelectorAll('button')].filter(vis).map(b => (b.getAttribute('aria-label') || '').slice(0,30) + '@' + Math.round(b.getBoundingClientRect().y) + '<' + (b.closest('side-navigation-v2, bard-sidenav, model-response') ? 'nav' : b.parentElement.tagName.toLowerCase()))}});
+})()"""
+UI_CLICK_JS = "(() => {" + _FIRE_CLICK_JS + _UI_COMMON_JS + """
+  const re = new RegExp(%s, 'i');
+  const hit = pool(%s).filter(e => { const x = d(e); return re.test(x.aria) || re.test(x.text) || re.test(x.icon) || re.test(x.tid); });
+  if (!hit.length) return JSON.stringify({ok: false, error: 'NO_MATCH'});
+  hit.sort((a, b) => (a.offsetWidth * a.offsetHeight) - (b.offsetWidth * b.offsetHeight));      // phần tử nhỏ nhất = nút thật, không phải khung bao
+  const el = hit[%d] || hit[0];
+  if (!%s) fireClick(el);
+  return JSON.stringify({ok: true, clicked: d(el), n: hit.length});
+})()"""
+
+# ---- Chọn MÔ HÌNH (Flash / Flash Lite / Pro / Thinking…) trên trang Gemini.
+# Giao diện Gemini hay đổi nên KHÔNG đoán một selector duy nhất: tìm mọi nút nhìn thấy có chữ/aria-label giống tên mô hình hoặc "chế độ",
+# ưu tiên nút gần ô nhập; mở menu, đọc các mục nhìn thấy trong lớp phủ (overlay), rồi bấm đúng mục. Không tìm thấy -> trả ok:false, KHÔNG làm gì
+# thêm (app vẫn dùng mô hình mặc định của tài khoản). Xem choose_model() để biết cách chọn.
+_MODEL_RE = r"/(flash|\bpro\b|thinking|\bfast\b|nhanh|t\u01b0 duy|m\u00f4 h\u00ecnh|\bmodel\b|ch\u1ebf \u0111\u1ed9|\bmode\b|\b[1-9]\.\d)/i"
+
+MODEL_PICKER_JS = """
+(() => {
+    const re = """ + _MODEL_RE + """;
+    const txt = el => (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+    const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+    document.querySelectorAll('[data-iset-picker]').forEach(e => e.removeAttribute('data-iset-picker'));
+    const input = document.querySelector('rich-textarea') || document.querySelector('[contenteditable="true"]');
+    const ir = input ? input.getBoundingClientRect() : null;
+    const all = Array.from(document.querySelectorAll('button, [role="button"], [role="combobox"]')).filter(vis).filter(b => {
+        const t = txt(b), a = b.getAttribute('aria-label') || '', d = b.getAttribute('data-test-id') || '';
+        return re.test(t) || re.test(a) || /mode|model/i.test(d);
+    });
+    const dist = b => { if (!ir) return 0; const r = b.getBoundingClientRect(); return Math.abs(r.top - ir.bottom) + Math.abs(r.left - ir.left) * 0.2; };
+    all.sort((x, y) => dist(x) - dist(y));
+    const cands = all.slice(0, 12).map(b => ({tag: b.tagName, id: b.getAttribute('data-test-id'), aria: b.getAttribute('aria-label'),
+                                              text: txt(b).slice(0, 60), cls: String(b.className || '').slice(0, 70)}));
+    if (!all.length) return JSON.stringify({ok: false, error: 'NO_MODEL_PICKER', cands: cands});
+    all[0].setAttribute('data-iset-picker', '1');
+    return JSON.stringify({ok: true, current: txt(all[0]) || all[0].getAttribute('aria-label') || '', cands: cands});
+})()
+"""
+
+MODEL_CLICK_PICKER_JS = """
+(() => {
+""" + _FIRE_CLICK_JS + """
+    const b = document.querySelector('[data-iset-picker="1"]');
+    if (!b) return JSON.stringify({ok: false, error: 'NO_PICKER_MARKED'});
+    fireClick(b);
+    return JSON.stringify({ok: true});
+})()
+"""
+
+MODEL_OPTIONS_JS = """
+(() => {
+    const txt = el => (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+    const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+    document.querySelectorAll('[data-iset-opt]').forEach(e => e.removeAttribute('data-iset-opt'));
+    const roots = Array.from(document.querySelectorAll('.cdk-overlay-container, [role="menu"], [role="listbox"], mat-bottom-sheet-container'));
+    const seen = new Set(), items = [];
+    for (const root of roots) {
+        for (const el of root.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], button, .mat-mdc-menu-item, .mdc-list-item')) {
+            if (!vis(el)) continue;
+            const t = txt(el);
+            if (!t || t.length > 160 || seen.has(t)) continue;
+            seen.add(t); items.push({el, t});
+        }
+    }
+    items.forEach((x, i) => x.el.setAttribute('data-iset-opt', String(i)));
+    return JSON.stringify({ok: true, options: items.map(x => x.t)});
+})()
+"""
+
+MODEL_CLICK_OPTION_JS = """
+(() => {
+""" + _FIRE_CLICK_JS + """
+    const b = document.querySelector('[data-iset-opt="%d"]');
+    if (!b) return JSON.stringify({ok: false, error: 'NO_OPTION'});
+    fireClick(b);
+    return JSON.stringify({ok: true});
+})()
+"""
+
+CLOSE_MENU_JS = """
+(() => {
+    for (const t of ['keydown', 'keyup']) {
+        const ev = new KeyboardEvent(t, {key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true});
+        document.dispatchEvent(ev); (document.activeElement || document.body).dispatchEvent(ev);
+    }
+    return JSON.stringify({ok: true});
+})()
+"""
+
+
+def choose_model(options, prefer_flash=True):
+    """Chọn mục menu mô hình: Flash (không phải Lite) -> 'Nhanh/Fast' (tên mới của Flash trong app) -> Flash Lite -> None (giữ mặc định).
+    Trả (chỉ số, nhãn lý do) hoặc (None, '')."""
+    low = [(o or "").casefold() for o in options]
+    lite = lambda s: "lite" in s  # noqa: E731
+    for i, o in enumerate(low):
+        if "flash" in o and not lite(o):
+            return i, "flash"
+    for i, o in enumerate(low):
+        if (re.search(r"\bfast\b", o) or "nhanh" in o) and not lite(o):
+            return i, "fast"
+    for i, o in enumerate(low):
+        if "flash" in o and lite(o):
+            return i, "flash-lite"
+    return None, ""
+
 
 # Đính ảnh tham chiếu qua input[type=file] ẩn ĐÃ THỬ VÀ THẤT BẠI trên
 # gemini.google.com thật (NO_UPLOAD_BUTTON — không có nút toolbar nào khớp
@@ -226,7 +453,7 @@ _FIRE_CLICK_JS = """
 # Đo thật: đọc-và-bấm liền tay chỉ trúng 3/6 lần, xen kẽ đều đặn hỏng–được.
 SCROLL_DOWNLOAD_JS = """
 (() => {
-    const comps = [...document.querySelectorAll('download-generated-image-button')];
+    const comps = __DL_FIND__;
     const comp = comps[comps.length - 1];
     if (!comp) return JSON.stringify({ok:false, error:'NO_DOWNLOAD_BUTTON'});
     const btn = comp.querySelector('button') || comp.querySelector('[role="button"]') || comp;
@@ -238,7 +465,7 @@ SCROLL_DOWNLOAD_JS = """
 # Toạ độ nút tải, đọc SAU khi cuộn đã dừng hẳn.
 DOWNLOAD_RECT_JS = """
 (() => {
-    const comps = [...document.querySelectorAll('download-generated-image-button')];
+    const comps = __DL_FIND__;
     const comp = comps[comps.length - 1];
     if (!comp) return JSON.stringify({ok:false, error:'NO_DOWNLOAD_BUTTON'});
     const btn = comp.querySelector('button') || comp.querySelector('[role="button"]') || comp;
@@ -268,8 +495,8 @@ CLICK_DOWNLOAD_JS = """
             || el.querySelector('gem-icon-button')
             || el;
     };
-    let comps = Array.from(document.querySelectorAll('download-generated-image-button'));
-    if (!comps.length) {
+    let comps = __DL_FIND__;
+    if (!comps.length && __IS_IMAGE__) {
         // Dự phòng: tìm theo nhãn, cả tiếng Anh lẫn tiếng Việt.
         comps = Array.from(document.querySelectorAll('[aria-label], [arialabel]'))
             .filter(e => /download.*full|full.*size|k\\u00edch th\\u01b0\\u1edbc \\u0111\\u1ea7y \\u0111\\u1ee7|t\\u1ea3i.*\\u0111\\u1ea7y \\u0111\\u1ee7/i
@@ -284,6 +511,17 @@ CLICK_DOWNLOAD_JS = """
                                   || target.getAttribute('arialabel') || ''});
 })()
 """
+
+
+def _dl_js(template, media=MEDIA_IMAGE):
+    """Gắn bộ tìm nút tải đúng loại vào các đoạn JS tải (SCROLL/RECT/CLICK_DOWNLOAD_JS)."""
+    media = _media(media)
+    return (template.replace("__DL_FIND__", _DL_FIND[media])
+            .replace("__IS_IMAGE__", "true" if media == MEDIA_IMAGE else "false"))
+
+
+def grab_image_js(index=0, media=MEDIA_IMAGE):
+    return GRAB_IMAGE_JS % (json.dumps(_MEDIA_IMG_SEL[_media(media)]), index)
 
 
 NEW_CHAT_JS = """
@@ -399,6 +637,10 @@ class GeminiDriver:
             time.sleep(1)
         return {"ok": False, "error": "PAGE_NOT_READY"}
 
+    def reload_page(self):
+        """Nạp lại trang Gemini bằng location.href (không dùng load_url: làm hỏng cửa sổ trên WebView2, xem new_chat)."""
+        run_js(self.window, f"setTimeout(() => location.href = '{GEMINI_URL}', 0); 1", timeout=20)
+
     def new_chat(self, timeout=45):
         """Mở cuộc trò chuyện mới và XÁC MINH là đã mở thật.
 
@@ -491,9 +733,10 @@ class GeminiDriver:
 
     # -- chờ kết quả -------------------------------------------------------
 
-    def _wait(self, prev_count, timeout, want_image, cancel=None):
+    def _wait(self, prev_count, timeout, want_image, cancel=None, media=MEDIA_IMAGE):
         """Chờ câu trả lời MỚI (count tăng) và đã render xong (aria-busy=false).
-        Nếu want_image: chờ tới khi có <generated-image> img."""
+        Nếu want_image: chờ tới khi có <generated-image> img (media="gif": <generated-video> img đã nạp)."""
+        media_key = "gifs" if _media(media) == MEDIA_GIF else "images"
         deadline = time.time() + timeout
         stable_text, stable_hits = None, 0
         last_text = ""
@@ -507,12 +750,12 @@ class GeminiDriver:
             last_text = clean_response_text(st.get("text")) or last_text
             busy = st.get("busy")
             if want_image:
-                if st.get("images") and busy == "false":
+                if st.get(media_key) and busy == "false":
                     return {"ok": True, "state": st}
                 # Đã trả lời xong mà không có ảnh nào -> Gemini trả lời bằng chữ
                 # (từ chối bản quyền, hết hạn mức, hiểu nhầm thành câu hỏi).
                 # Thoát sớm thay vì chờ hết cả timeout (trước đây tốn 5 phút mỗi lần).
-                if busy == "false" and not st.get("images"):
+                if busy == "false" and not st.get(media_key):
                     text = clean_response_text(st.get("text"))
                     if text and text == stable_text:
                         stable_hits += 1
@@ -554,32 +797,73 @@ class GeminiDriver:
             return sent
         return self._wait(prev, timeout, want_image=False, cancel=cancel)
 
+    def list_models(self, keep_open=False):
+        """Đọc danh sách mô hình ở nút chọn mô hình của Gemini (mở menu rồi đóng lại; không gửi gì). Trả
+        {ok, current, options:[nhãn…], cands:[…]} — `cands` là các nút đã dò (để chẩn đoán khi giao diện đổi)."""
+        pick = self._js(MODEL_PICKER_JS, timeout=20)
+        if not pick.get("ok"):
+            return pick
+        click = self._js(MODEL_CLICK_PICKER_JS)
+        if not click.get("ok"):
+            return {**click, "cands": pick.get("cands")}
+        time.sleep(1.0)
+        opts = self._js(MODEL_OPTIONS_JS)
+        if not keep_open:
+            self._js(CLOSE_MENU_JS)
+            time.sleep(0.4)
+        return {"ok": bool(opts.get("options")), "current": pick.get("current"), "options": opts.get("options") or [],
+                "cands": pick.get("cands"), **({} if opts.get("options") else {"error": "NO_MODEL_OPTIONS"})}
+
+    def select_model(self):
+        """Chọn Flash (không có thì Flash Lite) cho chat hiện tại. Trả {ok, chosen, current, options}; ok:False khi không chọn được
+        (khi đó vẫn dùng mô hình mặc định — người gọi chỉ nên ghi cảnh báo, không dừng việc)."""
+        info = self.list_models(keep_open=True)
+        if not info.get("ok"):
+            return info
+        idx, why = choose_model(info["options"])
+        if idx is None:
+            self._js(CLOSE_MENU_JS)
+            return {**info, "ok": False, "error": "NO_FLASH_OPTION"}
+        cur = (info.get("current") or "").casefold()
+        if cur and len(cur) < 40 and cur in info["options"][idx].casefold() and ("lite" in cur) == ("lite" in info["options"][idx].casefold()):
+            self._js(CLOSE_MENU_JS)                        # đang ở đúng mô hình rồi
+            return {**info, "ok": True, "chosen": info["options"][idx], "why": why, "already": True}
+        click = self._js(MODEL_CLICK_OPTION_JS % idx)
+        time.sleep(0.8)
+        self._js(CLOSE_MENU_JS)
+        return {**info, "ok": bool(click.get("ok")), "chosen": info["options"][idx], "why": why,
+                **({} if click.get("ok") else {"error": click.get("error")})}
+
     def focus_input(self):
         """Chỉ focus ô soạn thảo. Dùng trước khi Python bắn Ctrl+V THẬT ở tầng
         OS để đính ảnh tham chiếu — xem FOCUS_INPUT_JS phía trên."""
         return self._js(FOCUS_INPUT_JS, timeout=15)
 
-    def ask_image(self, prompt, timeout=240, cancel=None):
-        """Gửi prompt tạo ảnh, chờ ảnh xong rồi lấy ảnh về dạng data URL PNG."""
+    def ask_image(self, prompt, timeout=240, cancel=None, media=MEDIA_IMAGE):
+        """Gửi prompt tạo ảnh, chờ ảnh xong rồi lấy ảnh về dạng data URL PNG.
+        media="gif": chờ GIF; dataUrl khi đó chỉ là KHUNG ĐẦU (canvas không giữ chuyển động) — bytes GIF thật phải lấy
+        bằng click_download(media="gif"). Kết quả có thêm "media"."""
         prev = self.count_responses()
         if prev is None:
             return {"ok": False, "error": "JS_TIMEOUT: trang Gemini không phản hồi"}
         sent = self.send(prompt)
         if not sent.get("ok"):
             return sent
-        waited = self._wait(prev, timeout, want_image=True, cancel=cancel)
+        waited = self._wait(prev, timeout, want_image=True, cancel=cancel, media=media)
         if not waited.get("ok"):
             return waited
         time.sleep(1.0)  # để ảnh decode xong hẳn
         grab = {"ok": False, "error": "GRAB_FAILED"}
         for _ in range(5):
             # ảnh lớn -> toDataURL có thể lâu, cho hạn giờ rộng hơn
-            grab = self._js(GRAB_IMAGE_JS % 0, timeout=60)
+            grab = self._js(grab_image_js(0, media), timeout=60)
             if grab.get("ok"):
+                grab["media"] = _media(media)
                 return grab
             if grab.get("error") == "CANVAS_TAINTED" and grab.get("url"):
                 fetched = _fetch_image_as_data_url(grab["url"])
                 if fetched.get("ok"):
+                    fetched["media"] = _media(media)
                     fetched.setdefault("w", grab.get("w"))
                     fetched.setdefault("h", grab.get("h"))
                     return fetched
@@ -587,12 +871,88 @@ class GeminiDriver:
             time.sleep(1.5)
         return grab
 
+    def animate_still(self, timeout=360, cancel=None):
+        """Bấm nút "Tạo ảnh động" trên ảnh tĩnh MỚI NHẤT của chat đang mở rồi chờ GIF hiện (~35s đo thật). GIF tải về bằng
+        click_download(media="gif"). Lỗi trả {"ok":False,"error","text"}."""
+        base = self._js(ANIMATE_STATE_JS, timeout=20)
+        n0 = base.get("gifs", 0) if isinstance(base, dict) else 0
+        click = {}
+        for _ in range(8):                                   # nút chỉ có sau khi ảnh render xong
+            click = self._js(CLICK_ANIMATE_JS, timeout=30)
+            if click.get("ok") or click.get("error") != "NO_ANIMATE_BUTTON":
+                break
+            time.sleep(1.5)
+        if not click.get("ok"):
+            return click
+        deadline = time.time() + timeout
+        quiet, seen_busy = 0, False
+        while time.time() < deadline:
+            if cancel and cancel():
+                return {"ok": False, "error": "CANCELLED"}
+            time.sleep(2.0)
+            st = self._js(ANIMATE_STATE_JS, timeout=20)
+            if not isinstance(st, dict):
+                continue
+            if st.get("gifs", 0) > n0 and st.get("busy") == "false":
+                time.sleep(1.0)
+                return {"ok": True}
+            # Chỉ coi là hỏng khi Gemini ĐÃ từng bận (đã bắt đầu tạo) rồi trả lời xong mà vẫn không có GIF — ngay sau khi bấm,
+            # câu trả lời cũ (ảnh tĩnh) còn busy=false nên chưa được kết luận gì.
+            if st.get("busy") == "true":
+                seen_busy = True
+            if seen_busy and st.get("busy") == "false" and st.get("gifs", 0) <= n0:
+                quiet += 1
+                if quiet >= 6:
+                    return {"ok": False, "error": "NO_GIF_IN_RESPONSE", "text": st.get("text", "")}
+            else:
+                quiet = 0
+        return {"ok": False, "error": "GIF_TIMEOUT", "text": (self._js(ANIMATE_STATE_JS, timeout=20) or {}).get("text", "")}
+
+    def ui_dump(self):
+        return self._js(UI_DUMP_JS, timeout=20)
+
+    def ui_click(self, pattern, scope="any", index=0, real=False):
+        """Bấm phần tử nhìn thấy (ô soạn thảo/lớp phủ) có nhãn, chữ hoặc icon khớp regex `pattern`. real=True: chuột THẬT qua CDP vào tâm phần
+        tử (menu của Gemini có lúc bỏ qua sự kiện tổng hợp). Trả {ok, clicked} hoặc NO_MATCH."""
+        res = self._js(UI_CLICK_JS % (json.dumps(pattern), json.dumps(scope), index, "true" if real else "false"), timeout=20)
+        if real and res.get("ok"):
+            x, y, w, h = res["clicked"]["r"]
+            self.real_hover(x + w / 2, y + h / 2)
+            time.sleep(0.15)
+            res["real_ok"] = self.real_click(x + w / 2, y + h / 2)
+            if not res["real_ok"]:
+                res = {"ok": False, "error": "REAL_CLICK_FAILED"}
+        return res
+
+    GIF_TOOL_STEPS = (
+        ("Nội dung tải lên và công cụ|Add files|Upload|Tools", "composer"),
+        ("Tạo hình ảnh|Create image", "overlay"),
+        ("^(Định dạng|Format)", "composer"),
+        ("^GIF$", "overlay"),
+    )
+
+    def select_gif_tool(self):
+        """Bấm "+" -> "Tạo hình ảnh" -> "Định dạng" -> "GIF" (mỗi bước thử lại vài lần vì menu hiện chậm), rồi kiểm nút "Định dạng, GIF" đã hiện. Gọi SAU khi dán ảnh."""
+        for pat, scope in self.GIF_TOOL_STEPS:
+            res = {}
+            for _ in range(6):
+                res = self.ui_click(pat, scope, real=True)
+                if res.get("ok"):
+                    break
+                time.sleep(1.0)
+            if not res.get("ok"):
+                return {"ok": False, "error": f"GIF_TOOL_STEP_FAILED: {pat} ({res.get('error')})"}
+            time.sleep(1.2)
+        dump = self.ui_dump()
+        seen = [x for x in (dump.get("composer") or []) if x["r"][0] > 330 and re.search(r"gif", (x.get("text") or "") + " " + (x.get("aria") or ""), re.I)]   # x>330: bỏ các chat cũ ở thanh bên (có chữ GIF)
+        return {"ok": bool(seen), **({} if seen else {"error": "GIF_TOOL_NOT_SHOWN"})}
+
     def chat_path(self) -> str:
         """Đường dẫn của đoạn chat đang mở, để sau này quay lại đúng chỗ."""
         state = self._js(CHAT_STATE_JS, timeout=15)
         return state.get("path") or "" if isinstance(state, dict) else ""
 
-    def open_chat(self, path: str, timeout: int = 45) -> bool:
+    def open_chat(self, path: str, timeout: int = 45, media=MEDIA_IMAGE) -> bool:
         """Mở lại một đoạn chat cũ theo đường dẫn.
 
         Điều hướng bằng location.href, KHÔNG dùng window.load_url() — cái đó
@@ -611,7 +971,7 @@ class GeminiDriver:
         # Chờ ảnh và nút tải render xong; chat cũ tải lại mất vài giây.
         deadline = time.time() + 25
         while time.time() < deadline:
-            if self.download_button_count() > 0:
+            if self.download_button_count(media) > 0:
                 return True
             time.sleep(1)
         return False
@@ -661,13 +1021,17 @@ class GeminiDriver:
         time.sleep(0.05)
         return self.cdp("Input.dispatchMouseEvent", params % ("mouseReleased", x, y))
 
-    def download_button_count(self) -> int:
+    def real_hover(self, x: float, y: float) -> bool:
+        """Di chuột THẬT (CDP) tới toạ độ trong trang — làm hiện các nút chỉ bật khi rê chuột (nút tải GIF)."""
+        return self.cdp("Input.dispatchMouseEvent", '{"type":"mouseMoved","x":%.0f,"y":%.0f}' % (x, y))
+
+    def download_button_count(self, media=MEDIA_IMAGE) -> int:
         try:
-            return int(run_js(self.window, COUNT_DOWNLOAD_JS, timeout=15) or 0)
+            return int(run_js(self.window, count_download_js(media), timeout=15) or 0)
         except Exception:  # noqa: BLE001
             return 0
 
-    def click_download(self, timeout=25):
+    def click_download(self, timeout=25, media=MEDIA_IMAGE):
         """Bấm nút 'Tải hình ảnh có kích thước đầy đủ xuống' của Gemini.
 
         PHẢI CHỜ NÚT HIỆN RA TRƯỚC. _wait() trả về ngay khi <generated-image> đã
@@ -678,7 +1042,7 @@ class GeminiDriver:
         """
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if self.download_button_count() > 0:
+            if self.download_button_count(media) > 0:
                 break
             time.sleep(0.8)
         else:
@@ -686,12 +1050,17 @@ class GeminiDriver:
 
         # Ưu tiên chuột thật; chỉ lùi về click tổng hợp khi không gọi được CDP
         # (backend Qt chẳng hạn) — lúc đó chấp nhận chỉ tải được ảnh đầu tiên.
-        self._js(SCROLL_DOWNLOAD_JS, timeout=20)
+        # Nút tải GIF bị ẩn tới khi rê chuột vào GIF: gem-icon-button opacity 0 VÀ button pointer-events:none — đo thật
+        # trên trang: lúc đó elementFromPoint tại tâm nút trả về div.action-buttons, bấm chuột sẽ trượt. Rê chuột (CDP
+        # mouseMoved) tới đúng chỗ nút trước -> pointer-events:auto, rồi mới bấm. Làm luôn cho ảnh tĩnh, vô hại.
+        self._js(_dl_js(SCROLL_DOWNLOAD_JS, media), timeout=20)
         time.sleep(0.8)          # để cuộn dừng hẳn rồi mới đọc toạ độ
-        rect = self._js(DOWNLOAD_RECT_JS, timeout=20)
+        rect = self._js(_dl_js(DOWNLOAD_RECT_JS, media), timeout=20)
+        if rect.get("ok") and self.real_hover(rect["x"], rect["y"]):
+            time.sleep(0.5)      # chờ hiệu ứng hiện nút
         if rect.get("ok") and self.real_click(rect["x"], rect["y"]):
             return {"ok": True, "how": "real_click",
                     "x": round(rect["x"]), "y": round(rect["y"])}
-        result = self._js(CLICK_DOWNLOAD_JS)
+        result = self._js(_dl_js(CLICK_DOWNLOAD_JS, media))
         result["how"] = "synthetic"
         return result

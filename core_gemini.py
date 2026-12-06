@@ -165,46 +165,69 @@ def session_summary() -> str:
 # ------------------------------------------------------------------ watermark
 
 def _find_watermark_tool() -> Path:
-    beside = APP_DIR / "tools" / "GeminiWatermarkTool.exe"
+    beside = APP_DIR / "tools" / "GeminiWatermarkToolGif.exe"
     if beside.exists():
         return beside
-    return RESOURCE_DIR / "tools" / "GeminiWatermarkTool.exe"
+    return RESOURCE_DIR / "tools" / "GeminiWatermarkToolGif.exe"
 
 
-WATERMARK_TOOL = _find_watermark_tool()
+WATERMARK_TOOL_GIF = _find_watermark_tool()
+
+
+def _backup_original(path: Path):
+    """Giữ bản gốc (còn watermark) trong <thư mục set>/_original/ trước khi khử."""
+    try:
+        keep = path.parent / "_original"
+        keep.mkdir(exist_ok=True)
+        if not (keep / path.name).exists():
+            shutil.copy2(path, keep / path.name)
+    except OSError:
+        pass
+
+
+def _remove_still(path: Path) -> bool:
+    """Ảnh tĩnh: tự dò bố cục sao rồi đảo alpha (wmremove.py). Không thấy sao thì không đụng vào ảnh."""
+    import wmremove                      # import muộn: cần numpy
+    tools = RESOURCE_DIR / "tools"
+    if not (tools / "wm_alpha_96.png").exists():
+        tools = APP_DIR / "tools"
+    tmp = path.with_name(path.stem + "__nowm" + path.suffix)
+    try:
+        if wmremove.remove(path, tmp, tools) is None:
+            return False
+        _backup_original(path)
+        os.replace(tmp, path)
+        return True
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def remove_watermark(path: Path) -> bool:
     """Xoá watermark 'Gemini' khỏi ảnh đã lưu, TẠI CHỖ. True = ảnh đã được thay.
 
-    Ghi ra file tạm rồi mới thay thế: tool KHÔNG ghi output khi không thấy
-    watermark, trỏ -o thẳng vào ảnh gốc thì gặp ca đó là mất luôn ảnh."""
-    if not WATERMARK_TOOL.exists():
+    Ảnh tĩnh dùng wmremove.py; GIF vẫn dùng GeminiWatermarkToolGif.exe. Lỗi thiếu numpy được ném ra cho engine báo."""
+    if path.suffix.lower() != ".gif":
+        try:
+            return _remove_still(path)
+        except (OSError, ValueError):
+            return False
+    if not WATERMARK_TOOL_GIF.exists():
         return False
+    _backup_original(path)
     tmp = path.with_name(path.stem + "__nowm" + path.suffix)
-    try:
-        proc = subprocess.run(
-            [str(WATERMARK_TOOL), "--no-banner", "--quiet", "--denoise", "soft",
-             "-i", str(path), "-o", str(tmp)],
-            capture_output=True, timeout=180, creationflags=NO_WINDOW,
-        )
+    try:                                  # ghi ra file tạm: tool KHÔNG ghi output khi không thấy watermark
+        for extra in ([], ["--legacy"]):
+            proc = subprocess.run(
+                [str(WATERMARK_TOOL_GIF), "--no-banner", "--quiet", "--denoise", "soft", *extra, "-i", str(path), "-o", str(tmp)],
+                capture_output=True, timeout=180, creationflags=NO_WINDOW)
+            if proc.returncode == 0 and tmp.exists():
+                os.replace(tmp, path)
+                return True
     except (OSError, subprocess.SubprocessError):
-        proc = None
-    if proc is None or proc.returncode != 0 or not tmp.exists():
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        return False
-    try:
-        os.replace(tmp, path)
-    except OSError:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        return False
-    return True
+        pass
+    finally:
+        tmp.unlink(missing_ok=True)
+    return False
 
 
 # ------------------------------------------------------------------ downloads
@@ -275,7 +298,10 @@ class DownloadManager:
             with self.lock:
                 directory = self.target_dir or get_output_dir()
                 suggested = str(args.ResultFilePath or "")
-                ext = Path(suggested).suffix or ".png"
+                # Đuôi lấy theo tên file Gemini gợi ý (.png / .gif); không có thì theo tên đã expect().
+                ext = (Path(suggested).suffix
+                       or (Path(self.target_name).suffix if self.target_name else "")
+                       or ".png")
                 name = ((Path(self.target_name).stem + ext) if self.target_name
                         else (Path(suggested).name or "image.png"))
                 directory.mkdir(parents=True, exist_ok=True)
@@ -323,6 +349,43 @@ _kernel32.GlobalFree.restype = ctypes.c_void_p
 _kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
 _user32.SetClipboardData.restype = ctypes.c_void_p
 _user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+
+
+class clipboard_lock:
+    """Khoá LIÊN TIẾN TRÌNH quanh "ghi ảnh lên clipboard → dán vào Gemini": clipboard Windows chỉ có MỘT, nhiều ImageSet (mỗi tài khoản một
+    tiến trình) dán song song sẽ đè ảnh của nhau. Mutex có tên; chờ tối đa `timeout` giây rồi cứ chạy (thà có nguy cơ lẫn ảnh còn hơn kẹt)."""
+    NAME = "Local\\ImageSet_Clipboard_Paste"
+
+    def __init__(self, timeout: float = 90.0):
+        self.timeout, self.h = timeout, None
+
+    def __enter__(self):
+        try:
+            k = ctypes.windll.kernel32
+            k.CreateMutexW.restype = ctypes.c_void_p
+            k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+            k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            self.h = k.CreateMutexW(None, 0, self.NAME)
+            if self.h:
+                got = k.WaitForSingleObject(self.h, int(self.timeout * 1000))
+                if got not in (0, 0x80):                      # WAIT_OBJECT_0 / WAIT_ABANDONED = đã giữ khoá; còn lại (quá hạn) thì chạy không khoá
+                    k.CloseHandle(ctypes.c_void_p(self.h))
+                    self.h = None
+        except Exception:  # noqa: BLE001 - không dùng được mutex thì chạy như cũ
+            self.h = None
+        return self
+
+    def __exit__(self, *exc):
+        if self.h:
+            try:
+                k = ctypes.windll.kernel32
+                k.ReleaseMutex.argtypes = [ctypes.c_void_p]
+                k.ReleaseMutex(self.h)
+                k.CloseHandle(ctypes.c_void_p(self.h))
+            except Exception:  # noqa: BLE001
+                pass
+        self.h = None
+        return False
 
 
 def set_clipboard_image(image: Image.Image) -> bool:

@@ -11,8 +11,8 @@ from ctypes import wintypes
 _u32 = ctypes.windll.user32
 _k32 = ctypes.windll.kernel32
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-_PREFIXES = ("ImageSet", "Gemini (nền)")
-_EXES = {"python.exe", "pythonw.exe", "imageset.exe"}
+_PREFIXES = ("AnyImageSet", "ImageSet", "Gemini (nền)")
+_EXES = {"python.exe", "pythonw.exe", "anyimageset.exe", "imageset.exe"}
 
 _k32.OpenProcess.restype = wintypes.HANDLE
 _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]

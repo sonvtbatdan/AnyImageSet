@@ -1,0 +1,22 @@
+{
+  "id": "anyimageset",
+  "name": "AnyImageSet (Gemini Image & Text)",
+  "tier": "01_workers",
+  "type": "worker",
+  "port": null,
+  "start": ".venv/Scripts/pythonw.exe main.py",
+  "headless": ".venv/Scripts/pythonw.exe main.py --batch {spec} --background",
+  "resources": [
+    "GEMINI_POOL"
+  ],
+  "calls": [
+    "gemini-watermark"
+  ],
+  "tags": [
+    "worker",
+    "image",
+    "gemini",
+    "webview"
+  ],
+  "desc": "Tạo bộ ảnh đồng phong cách & hỏi chữ qua gemini.google.com đa tài khoản (không tốn API key), giao diện Liquid Glass."
+}

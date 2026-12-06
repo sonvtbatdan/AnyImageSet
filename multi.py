@@ -22,8 +22,10 @@ spec: như batch.py (set_name, style, ratio, objects, status_path…) cộng
 `objects` là các object CẦN vẽ (luôn được tạo MỚI, kể cả khi đã có ảnh). status_path: như batch thường + "lanes": [{id,label,state,message,done,restarts}].
 """
 
+import collections
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -39,6 +41,7 @@ STALL_S = 600.0            # một luồng im (status không cập nhật) quá 
 START_WAIT_S = 300.0       # chờ luồng khởi động tới lúc có status đầu tiên
 HUNG_KILL_S = 45.0         # cửa sổ của luồng "not responding" liên tục chừng này giây → đóng và mở lại
 MAX_RESTARTS = 2           # số lần mở lại tối đa cho MỘT luồng
+LOG_KEEP = 60             # số dòng nhật ký gần nhất đưa vào file trạng thái (file .log đầy đủ nằm cạnh file trạng thái)
 EXTRA_PASSES = 2           # còn việc mà không luồng nào đang chạy → mở lại các luồng khoẻ (tối đa chừng này lần)
 EXIT_WAIT_S = 30.0         # sau khi xong việc, chờ các luồng tự thoát chừng này giây rồi mới đóng
 HEALTHY = ("done", "partial")
@@ -93,6 +96,9 @@ class Lane:
         self.final = None
         self.spec_path = None
         self.status_path = None
+        self.seen = False          # đã từng đọc được file trạng thái của lần chạy này chưa
+        self.last_stt = None       # trạng thái đọc được gần nhất (đọc hụt do file đang được ghi đè thì dùng lại)
+        self.last_msg = None
 
     def info(self, done: int = 0) -> dict:
         return {"id": self.id, "label": self.label, "state": (self.final or {}).get("state") or self.state or "starting",
@@ -111,6 +117,7 @@ class MultiRunner:
         self.queue_dir = self.work_dir / "queue"
         self.inbox_dir = self.work_dir / "inbox"
         self.q = None
+        self.have = {}
         self.files = {}
         self.dead = {}
         self.errors = []
@@ -124,11 +131,25 @@ class MultiRunner:
         self.unhealthy = set()
         self.restarts_total = 0
         self.last_final = {}
+        self.log_lines = collections.deque(maxlen=LOG_KEEP)
+        self.log_path = self.status_path.with_suffix(".log")
+        self._seen_done, self._seen_dead = set(), set()
+
+    def log(self, text):
+        """Nhật ký tiến trình: giữ LOG_KEEP dòng cuối trong status ("log") và ghi đầy đủ ra file .log cạnh file trạng thái."""
+        line = f"{time.strftime('%H:%M:%S')} {text}"
+        self.log_lines.append(line)
+        try:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.log_path, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except OSError:
+            pass
 
     # ------------------------------------------------------------------ tiến trình con
     def _spawn_real(self, lane: Lane, spec_path: Path):
         prof = ACC.profile_of(lane.id)
-        override = os.environ.get("IMAGESET_WORKER_CMD")        # JSON list: lệnh thay cho `python main.py` (chỉ dùng trong test)
+        override = os.environ.get("ANYIMAGESET_WORKER_CMD") or os.environ.get("IMAGESET_WORKER_CMD")        # JSON list: lệnh thay cho `python main.py` (chỉ dùng trong test)
         cmd = json.loads(override) if override else [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, str(MAIN_PY)]
         cmd += ["--batch", str(spec_path), "--background"] + (["--profile", prof] if prof else [])
         return subprocess.Popen(cmd, cwd=str(ACC.APP_DIR), creationflags=NO_WINDOW, close_fds=True)
@@ -144,6 +165,8 @@ class MultiRunner:
         lane.status_path.unlink(missing_ok=True)               # trạng thái cũ không được lẫn vào lần chạy mới
         lane.proc = self.spawn(lane, lane.spec_path)
         lane.started, lane.msg, lane.state, lane.final, lane.hung_since = self.clock(), None, None, None, None
+        lane.seen, lane.last_stt, lane.last_msg = False, None, None
+        self.log(f"[{lane.label}] mở luồng" + (f" (lần mở lại {lane.restarts})" if lane.restarts else ""))
 
     # ------------------------------------------------------------------ trạng thái gộp
     def pending(self) -> list:
@@ -169,7 +192,8 @@ class MultiRunner:
                 message = f"{len(self.files)}/{len(self.names)} ảnh · {len(live)} luồng ({parts}){wait}"
         data = {"state": st, "message": message, "total": len(self.names), "done": len(self.files), "missing": [n for n in self.names if n not in self.files],
                 "files": dict(self.files), "errors": self.errors[-8:], "round": self.round, "current": None,
-                "updated": time.time(), "pid": os.getpid(), "lanes": [ln.info(by_lane.get(ln.id, 0)) for ln in self.lanes.values()]}
+                "updated": time.time(), "pid": os.getpid(), "lanes": [ln.info(by_lane.get(ln.id, 0)) for ln in self.lanes.values()],
+            "log": list(self.log_lines), "dead": dict(self.dead)}
         tmp = self.status_path.with_name(self.status_path.name + ".tmp")
         self.status_path.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -206,6 +230,7 @@ class MultiRunner:
         """Luồng đã kết thúc (thoát, chết, bị đóng): trả mọi phiếu nó đang giữ; luồng không khoẻ thì loại khỏi nhóm."""
         released = self.q.release_lane(lane.id)
         self.last_final[lane.id] = lane.final
+        self.log(f"[{lane.label}] luồng kết thúc ({lane.final.get('state')}): {str(lane.final.get('message') or '')[:160]}" + (f" — trả {released} việc dở" if released else ""))
         if lane.final.get("state") not in HEALTHY:
             self.unhealthy.add(lane.id)
             self.errors.append(f"{lane.label} dừng ({lane.final.get('state')}): {str(lane.final.get('message') or '')[:120]}"
@@ -215,14 +240,22 @@ class MultiRunner:
         proc = lane.proc
         stt = read_status(lane.status_path)
         if stt:
+            lane.seen, lane.last_stt = True, stt
+        elif lane.seen:
+            stt = lane.last_stt          # file đang được luồng ghi đè đúng lúc ta đọc (Windows) — KHÔNG phải mất trạng thái: dùng lại bản trước
+        if stt:
             lane.msg, lane.state = stt.get("message"), stt.get("state")
+            if lane.msg != lane.last_msg:
+                lane.last_msg = lane.msg
+                if lane.state not in ("running",) or not str(lane.msg).startswith(("Đang tạo", "Chờ việc")):
+                    self.log(f"[{lane.label}] {lane.state}: {str(lane.msg)[:160]}")
             if proc.poll() is None and time.time() - float(stt.get("updated", time.time())) > STALL_S:
                 self._kill(lane)
-                lane.final = {"state": "error", "message": f"{lane.label}: ImageSet không cập nhật trạng thái quá {int(STALL_S // 60)} phút (có thể treo)."}
+                lane.final = {"state": "error", "message": f"{lane.label}: AnyImageSet không cập nhật trạng thái quá {int(STALL_S // 60)} phút (có thể treo)."}
                 return self._lane_ended(lane)
-        elif self.clock() - lane.started > START_WAIT_S and proc.poll() is None:
+        elif not lane.seen and self.clock() - lane.started > START_WAIT_S and proc.poll() is None:
             self._kill(lane)
-            lane.final = {"state": "error", "message": f"{lane.label}: ImageSet không khởi động được (không thấy trạng thái sau {int(START_WAIT_S // 60)} phút)."}
+            lane.final = {"state": "error", "message": f"{lane.label}: AnyImageSet không khởi động được (không thấy trạng thái sau {int(START_WAIT_S // 60)} phút)."}
             return self._lane_ended(lane)
         if proc.poll() is None and not getattr(proc, "is_local", False):
             total, hung = self.hung_probe(lane.tag)
@@ -232,7 +265,7 @@ class MultiRunner:
                     self._kill(lane)
                     self.q.release_lane(lane.id)
                     if lane.restarts >= MAX_RESTARTS:
-                        lane.final = {"state": "error", "message": f"{lane.label}: ImageSet bị treo (not responding) {MAX_RESTARTS + 1} lần liên tiếp."}
+                        lane.final = {"state": "error", "message": f"{lane.label}: AnyImageSet bị treo (not responding) {MAX_RESTARTS + 1} lần liên tiếp."}
                         return self._lane_ended(lane)
                     lane.restarts += 1
                     self.restarts_total += 1
@@ -246,7 +279,7 @@ class MultiRunner:
             code = proc.returncode
             lane.final = fin if (fin and fin.get("state") in ("done", "partial", "quota", "error")) else {
                 "state": {0: "done", 2: "partial", 3: "quota"}.get(code, "error"),
-                "message": f"{lane.label}: ImageSet thoát (mã {code}) mà không báo trạng thái."}
+                "message": f"{lane.label}: AnyImageSet thoát (mã {code}) mà không báo trạng thái."}
             self._lane_ended(lane)
 
     # ------------------------------------------------------------------ điều phối
@@ -265,6 +298,7 @@ class MultiRunner:
             for n in names:
                 if n not in self.names:
                     self.names.append(n)
+                self.have.pop(n, None)
                 self.files.pop(n, None)              # đang được vẽ lại: chưa tính là xong cho tới khi phiếu mới xong
                 self.dead.pop(n, None)
             added += len(names)
@@ -274,26 +308,70 @@ class MultiRunner:
                 pass
         return added
 
+    def _existing_files(self) -> dict:
+        """{tên: ảnh mới nhất} của object ĐÃ CÓ ảnh trong thư mục của Set (không nằm trong `redo`) — các luồng kéo việc luôn vẽ MỚI nên nếu phát
+        phiếu cho cả những object này thì vẽ lại hết (phí hạn mức). Cùng quy ước đặt tên với engine: <tên>_<YYYYMMDD>_<HHMMSS>[…].png."""
+        from core_gemini import safe_name
+        set_dir = self.output_dir / safe_name(self.spec.get("set_name") or "")
+        redo = {n.strip() for n in self.spec.get("redo", [])}
+        out = {}
+        if not set_dir.is_dir():
+            return out
+        for n in self.names:
+            if n in redo:
+                continue
+            ext = r"gif" if self.spec.get("format") == "gif" else r"(png|jpe?g|webp)"   # format gif: ảnh tĩnh trung gian không tính là xong
+            pat = re.compile(re.escape(safe_name(n)) + r"_\d{8}_\d{6}.*\." + ext + "$", re.I)
+            fs = [f for f in set_dir.iterdir() if f.is_file() and pat.match(f.name)]
+            if fs:
+                out[n] = str(max(fs, key=lambda f: f.stat().st_mtime))
+        return out
+
     def _refresh(self):
-        self.files = self.q.done_files()
+        self.files = {**self.have, **self.q.done_files()}
+        for n, path in self.files.items():
+            if (n, path) not in self._seen_done:
+                self._seen_done.add((n, path))
+                self.log(f"✔ «{n}» xong ({len(self.files)}/{len(self.names)})")
         usable = [i for i in self.lanes if i not in self.unhealthy]
         dead = self.q.dead(usable)
         for n, why in dead.items():
             if n not in self.dead:
                 self.errors.append(f"«{n}» thất bại ở mọi luồng đã thử: {why}")
+                self.log(f"✖ «{n}» thất bại ở mọi luồng đã thử: {why}")
         self.dead = dead
 
+    def _revive(self):
+        """Luồng chết vì lỗi tạm (treo, bị giết nhầm, tiến trình sập — KHÔNG phải hết hạn mức / chưa đăng nhập) mà còn việc → mở lại, tối đa MAX_RESTARTS lần."""
+        if not self.pending():
+            return
+        for ln in self.lanes.values():
+            if ln.final is None or ln.final.get("state") != "error" or ln.restarts >= MAX_RESTARTS or "đăng nhập" in str(ln.final.get("message")):
+                continue
+            ln.restarts += 1
+            self.restarts_total += 1
+            self.unhealthy.discard(ln.id)
+            self.errors.append(f"{ln.label}: tự mở lại luồng sau lỗi ({ln.restarts}/{MAX_RESTARTS}).")
+            self.sleep(3.0)
+            self._launch(ln)
+
     def run(self) -> int:
-        self.q = WQ.WorkQueue.create(self.queue_dir, self.names, self.max_attempts)
+        self.log_path.unlink(missing_ok=True)
+        self.have = self._existing_files()
+        todo = [n for n in self.names if n not in self.have]
+        if self.have:
+            self.log(f"Bỏ qua {len(self.have)} ảnh đã có sẵn trên đĩa (không vẽ lại): " + ", ".join(list(self.have)[:6]) + (" …" if len(self.have) > 6 else ""))
+        self.q = WQ.WorkQueue.create(self.queue_dir, todo, self.max_attempts)
+        self.log(f"Bắt đầu: {len(self.names)} ảnh, {len(self.accts)} tài khoản ({', '.join(a['label'] for a in self.accts)}).")
         self.lanes = {a["id"]: Lane(a) for a in self.accts}
         passes = 0
         try:
-            self.write("starting", f"Đang khởi động {len(self.accts)} luồng Gemini…")
-            for ln in self.lanes.values():
-                self._launch(ln)
             self.inbox_dir.mkdir(parents=True, exist_ok=True)
             for old in self.inbox_dir.glob("*.json"):      # hộp thư của lượt trước không được lẫn vào lượt này
                 old.unlink(missing_ok=True)
+            self.write("starting", f"Đang khởi động {len(self.accts)} luồng Gemini…")
+            for ln in self.lanes.values():
+                self._launch(ln)
             while not self.cancelled:
                 if self._drain_inbox():
                     passes = 0                              # có việc mới: cho phép mở lại các luồng đã thoát vì hết việc
@@ -301,6 +379,7 @@ class MultiRunner:
                     if ln.final is None:
                         self._step_lane(ln)
                 self._refresh()
+                self._revive()
                 if not self.pending():
                     if self._drain_inbox():                 # việc mới đến đúng lúc vừa xong: đừng đóng hàng đợi
                         passes = 0
@@ -317,6 +396,7 @@ class MultiRunner:
                         self._launch(ln)
                 self.write()
                 self.sleep(POLL_S)
+            self.log(f"Điều phối kết thúc vòng: {len(self.files)}/{len(self.names)} ảnh.")
             self.q.close()                                       # mọi việc đã xong/bỏ (hoặc dừng): các luồng thấy cờ này thì thoát
             if not self.cancelled:
                 end = self.clock() + EXIT_WAIT_S
@@ -360,13 +440,14 @@ class LocalProc:
     poll()/returncode/kill() + ghi file trạng thái cùng định dạng worker thường. Cũng KÉO VIỆC từ hàng đợi chung như worker thường."""
     is_local = True
 
-    def __init__(self, engine, store, set_id: str, queue_dir, lane_id: str, status_path, sleep=time.sleep):
+    def __init__(self, engine, store, set_id: str, queue_dir, lane_id: str, status_path, sleep=time.sleep, fmt: str = "image"):
         self.engine, self.store, self.set_id = engine, store, set_id
         self.queue_dir, self.lane_id, self.status_path = Path(queue_dir), lane_id, Path(status_path)
         self.pid = os.getpid()
         self.returncode = None
         self._killed = False
         self._sleep = sleep
+        self.fmt = fmt
         self.made = 0
         threading.Thread(target=self._run, daemon=True, name="multi-local").start()
 
@@ -397,7 +478,9 @@ class LocalProc:
         s = self.store.get_set(self.set_id) or {"objects": []}
         for o in s["objects"]:
             if o["name"].strip() == name:
-                new = [f for f in o.get("files", []) if Path(f).is_file() and Path(f).stat().st_mtime >= since - 0.05]
+                new = [f for f in o.get("files", [])
+                       if Path(f).is_file() and Path(f).stat().st_mtime >= since - 0.05
+                       and (self.fmt != "gif" or Path(f).suffix.lower() == ".gif")]
                 return max(new, key=lambda f: Path(f).stat().st_mtime) if new else None
         return None
 
@@ -491,4 +574,8 @@ def run_from_spec(spec_path) -> int:
     accts = load_accounts(spec.get("accounts") or [])
     if not accts:
         raise ValueError("spec.accounts không có tài khoản hợp lệ nào (xem accounts.json)")
+    need = ACC.required_tier(spec)
+    accts = ACC.eligible(accts, need)
+    if not accts:
+        raise ValueError(f"việc này cần tài khoản hạng {need.upper()} trở lên, spec.accounts không có tài khoản nào đủ hạng")
     return MultiRunner(spec, accts).run()

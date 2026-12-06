@@ -37,6 +37,7 @@ except Exception:
         pass
 
 import base64  # noqa: E402
+import collections  # noqa: E402
 import json  # noqa: E402
 import io  # noqa: E402
 import subprocess  # noqa: E402
@@ -56,10 +57,12 @@ from store import RATIOS, Store, parse_prompt_text  # noqa: E402
 
 webview.settings["ALLOW_DOWNLOADS"] = True
 
-APP_NAME = "ImageSet"
-APP_VERSION = "1.0"
+APP_NAME = "AnyImageSet"
+APP_VERSION = "2.0"
 CONTACT_EMAIL = "sonvt.tzone@gmail.com"
-IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+AUTO_ROUNDS = 3                    # tạo nhiều tài khoản: tự chạy tiếp phần còn thiếu tối đa chừng này vòng
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+GIF_INLINE_MAX = 8 * 1024 * 1024     # GIF nhỏ hơn mức này được gửi nguyên file lên giao diện để xem có chuyển động
 
 STARTUP_WARNINGS = []
 # `--background` (đi kèm --batch): chạy nền — giao diện ImageSet ẩn hẳn, cửa sổ Gemini trong suốt + không hiện trên thanh tác vụ.
@@ -87,7 +90,7 @@ class Api:
         self._main = main_window_ref      # list 1 phần tử, điền sau khi tạo cửa sổ
         self._engine = None
         self._multi_run = None             # MultiRunner đang chạy (tạo ảnh nhiều tài khoản từ giao diện) hoặc None — tên có gạch dưới: pywebview không đi sâu
-        self._thumb_cache = {}
+        self._thumb_cache = collections.OrderedDict()
         self._thumb_lock = threading.Lock()
 
     # ------------------------------------------------------------ khởi động
@@ -118,7 +121,8 @@ class Api:
         if not s:
             return None
         out = dict(s)
-        out["has_ref"] = bool(s.get("style_ref")) and Path(s["style_ref"]).exists()
+        ref = self._store.resolve_style_ref(s) if hasattr(self._store, "resolve_style_ref") else s.get("style_ref")
+        out["has_ref"] = bool(ref) and Path(ref).exists()
         out["objects"] = [dict(o, files=[f for f in o.get("files", []) if Path(f).exists()])
                           for o in s["objects"]]
         return out
@@ -239,7 +243,7 @@ class Api:
 
     # ----------------------------------------------------------------- ảnh
     def image_data(self, path, max_edge=320):
-        """Data URL JPEG đã thu nhỏ để hiển thị. Có cache theo (path, mtime, cỡ)."""
+        """Data URL ảnh thu nhỏ (JPEG hoặc PNG giữ alpha nếu có nền trong suốt). Có cache LRU theo (path, mtime, cỡ)."""
         try:
             p = Path(path)
             key = (str(p), p.stat().st_mtime_ns, max_edge)
@@ -247,23 +251,45 @@ class Api:
             return ""
         with self._thumb_lock:
             hit = self._thumb_cache.get(key)
-        if hit:
-            return hit
+            if hit:
+                self._thumb_cache.move_to_end(key)
+                return hit
+        if p.suffix.lower() == ".gif":
+            try:
+                if p.stat().st_size <= GIF_INLINE_MAX:   # gửi nguyên GIF: thumbnail/lightbox chạy được chuyển động
+                    url = "data:image/gif;base64," + base64.b64encode(p.read_bytes()).decode()
+                    with self._thumb_lock:
+                        self._thumb_cache[key] = url
+                        if len(self._thumb_cache) > 400:
+                            self._thumb_cache.popitem(last=False)
+                    return url
+            except OSError:
+                return ""
         try:
             img = Image.open(p)
             img.load()
-            full = img.size
-            img = img.convert("RGB")
+            has_alpha = False
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                has_alpha = rgba.getchannel("A").getextrema()[0] < 255
+                img = rgba if has_alpha else rgba.convert("RGB")
+            else:
+                img = img.convert("RGB")
             img.thumbnail((max_edge, max_edge))
             buf = io.BytesIO()
-            img.save(buf, "JPEG", quality=85 if max_edge > 600 else 80)
+            if has_alpha:
+                img.save(buf, "PNG", optimize=True)
+                mime = "image/png"
+            else:
+                img.save(buf, "JPEG", quality=85 if max_edge > 600 else 80)
+                mime = "image/jpeg"
         except (OSError, ValueError):
             return ""
-        url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+        url = f"data:{mime};base64," + base64.b64encode(buf.getvalue()).decode()
         with self._thumb_lock:
-            if len(self._thumb_cache) > 600:
-                self._thumb_cache.clear()
             self._thumb_cache[key] = url
+            if len(self._thumb_cache) > 400:
+                self._thumb_cache.popitem(last=False)
         return url
 
     def image_info(self, path):
@@ -277,9 +303,10 @@ class Api:
 
     def ref_data(self, set_id):
         s = self._store.get_set(set_id)
-        if not s or not s.get("style_ref"):
+        if not s:
             return ""
-        return self.image_data(s["style_ref"], 480)
+        ref = self._store.resolve_style_ref(s) if hasattr(self._store, "resolve_style_ref") else s.get("style_ref")
+        return self.image_data(ref, 480) if ref else ""
 
     def open_file(self, path):
         try:
@@ -306,6 +333,16 @@ class Api:
             os.startfile(folder)
 
     def copy_image(self, path):
+        if Path(path).suffix.lower() == ".gif":
+            # Clipboard dạng ảnh (bitmap) chỉ giữ khung đầu: copy GIF dưới dạng FILE để dán vào chat/Explorer vẫn động.
+            try:
+                proc = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                                       "Set-Clipboard -LiteralPath $env:ISET_COPY_PATH"],
+                                      env={**os.environ, "ISET_COPY_PATH": str(Path(path))},
+                                      capture_output=True, timeout=20, creationflags=core.NO_WINDOW)
+                return {"ok": proc.returncode == 0}
+            except (OSError, subprocess.SubprocessError):
+                return {"ok": False}
         try:
             img = Image.open(path)
             img.load()
@@ -338,7 +375,14 @@ class Api:
             return {"ok": False, "error": "Đang tạo ảnh nhiều tài khoản — bấm Dừng hoặc chờ xong."}
         import accounts
         accts = accounts.enabled()
-        if len(accts) >= 2 and len(obj_ids) >= 2:
+        need = accounts.required_tier(self._store.get_set(set_id) or {})
+        if need != "free":
+            ok = accounts.eligible(accts, need)
+            if not ok:
+                return {"ok": False, "error": f"Set này cần tài khoản hạng {need.upper()} trở lên. Chỉnh hạng/bật tài khoản trong Cài đặt."}
+            if [a["id"] for a in ok] != [accounts.MAIN_ID] and (len(obj_ids) >= 2 or accounts.MAIN_ID not in [a["id"] for a in ok]):
+                return self._generate_multi(set_id, obj_ids, ok)
+        elif len(accts) >= 2 and len(obj_ids) >= 2:
             return self._generate_multi(set_id, obj_ids, accts)
         err = self._engine.enqueue(set_id, obj_ids)
         return {"ok": not err, "error": err}
@@ -362,42 +406,69 @@ class Api:
         empty = [o["name"] for o in objs if not o["prompt"].strip()]
         if empty:
             return {"ok": False, "error": "Object chưa có prompt: " + ", ".join(empty[:5])}
-        ref = s.get("style_ref") if (s.get("use_ref") and s.get("style_ref") and Path(s["style_ref"]).exists()) else ""
+        ref_path = store.resolve_style_ref(s) if hasattr(store, "resolve_style_ref") else s.get("style_ref")
+        ref = ref_path if (s.get("use_ref") and ref_path and Path(ref_path).exists()) else ""
         names = [o["name"].strip() for o in objs]
         by_name = {o["name"].strip(): o["id"] for o in objs}
         status = core.DATA_DIR / ".multi" / f"{set_id}.status.json"
-        spec = {"set_name": s["name"], "style": s.get("style", ""), "ratio": s.get("ratio", "16:9"), "prefix": s.get("prefix", ""),
-                "suffix": s.get("suffix", ""), "style_ref": ref, "objects": [{"name": o["name"].strip(), "prompt": o["prompt"]} for o in objs],
-                "status_path": str(status), "output_dir": str(get_output_dir()),
+        fmt = s.get("format") or "image"
+        is_gif = fmt == "gif"
+        base = {"set_name": s["name"], "style": s.get("style", ""), "ratio": s.get("ratio", "16:9"), "format": fmt,
+                "prefix": s.get("prefix", ""),
+                "transparent": bool(s.get("transparent")), "tier": s.get("need", "free"),
+                "suffix": s.get("suffix", ""), "style_ref": ref, "status_path": str(status), "output_dir": str(get_output_dir()),
                 "accounts": [a["id"] for a in accts]}
-        runner = multi.MultiRunner(spec, accts, on_update=lambda d: self._multi_update(set_id, by_name, names, d))
-
-        def spawn(lane, spec_path):
-            if lane.id == "main":            # tài khoản chính = chính cửa sổ Gemini của giao diện này: chạy ngay trong Engine hiện có
-                shard = json.loads(Path(spec_path).read_text(encoding="utf-8"))
-                return multi.LocalProc(eng, store, set_id, shard["queue_dir"], shard["lane_id"], shard["status_path"])
-            return runner._spawn_real(lane, spec_path)
-        runner.spawn = spawn
-        self._multi_run = runner
-        eng.multi = {"set_id": set_id, "waiting": [[set_id, i] for i in by_name.values()]}
+        prompts = {o["name"].strip(): o["prompt"] for o in objs}
+        total = len(names)
+        eng.multi = {"set_id": set_id, "waiting": [[set_id, i] for i in by_name.values()], "log": [], "lanes": [], "pct": 0.0}
         eng.set_status(f"Tạo ảnh bằng {len(accts)} tài khoản Gemini song song…")
 
+        def run_round(todo, round_no):
+            spec = dict(base, objects=[{"name": n, "prompt": prompts[n]} for n in todo])
+            runner = multi.MultiRunner(spec, accts, on_update=lambda d: self._multi_update(set_id, by_name, names, d, round_no, is_gif=is_gif))
+
+            def spawn(lane, spec_path):
+                if lane.id == "main":            # tài khoản chính = chính cửa sổ Gemini của giao diện này: chạy ngay trong Engine hiện có
+                    shard = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+                    return multi.LocalProc(eng, store, set_id, shard["queue_dir"], shard["lane_id"], shard["status_path"], fmt=fmt)
+                return runner._spawn_real(lane, spec_path)
+            runner.spawn = spawn
+            self._multi_run = runner
+            return runner, runner.run()
+
+        def missing_names():
+            cur = store.get_set(set_id) or {"objects": []}
+            have = {o["name"].strip() for o in cur["objects"]
+                    if any(Path(f).is_file() and (not is_gif or Path(f).suffix.lower() == ".gif") for f in o.get("files", []))}
+            return [n for n in names if n not in have]
+
         def work():
-            code = 1
+            code, rounds, runner = 1, 0, None
+            todo = list(names)
             try:
-                code = runner.run()
+                while True:
+                    rounds += 1
+                    before = len(missing_names())
+                    runner, code = run_round(todo, rounds)
+                    todo = missing_names()
+                    # Tự tiếp tục phần còn thiếu (tối đa AUTO_ROUNDS vòng, dừng khi vòng vừa rồi không tạo thêm được ảnh nào / hết hạn mức / bị dừng)
+                    if runner.cancelled or code == 3 or not todo or rounds >= AUTO_ROUNDS or len(todo) >= before:
+                        break
+                    runner.log(f"Còn thiếu {len(todo)} ảnh — tự tạo tiếp (vòng {rounds + 1}/{AUTO_ROUNDS}).")
+                    eng.set_status(f"Còn thiếu {len(todo)} ảnh — tự tạo tiếp (vòng {rounds + 1}/{AUTO_ROUNDS})…")
             finally:
+                left = missing_names()
+                n = total - len(left)
                 data = multi.read_status(status) or {}
-                n, total = len(runner.files), len(names)
-                if code == 0:
+                if not left:
                     eng.emit("toast", f"Đã tạo đủ {n}/{total} ảnh", f"bằng {len(accts)} tài khoản song song")
                 elif code == 3:
                     eng.emit("warn", "Hết hạn mức ở mọi tài khoản", (data.get("message") or "")[:600])
-                elif runner.cancelled:
+                elif runner is not None and runner.cancelled:
                     eng.emit("toast", "Đã dừng", f"đã có {n}/{total} ảnh")
                 else:
-                    eng.emit("warn", f"Còn thiếu {total - n} ảnh", (data.get("message") or "")[:600])
-                eng.set_status(f"Xong lượt nhiều tài khoản: {n}/{total} ảnh.")
+                    eng.emit("warn", f"Còn thiếu {len(left)} ảnh", (data.get("message") or "")[:600])
+                eng.set_status(f"Xong lượt nhiều tài khoản: {n}/{total} ảnh." + (f" Chi tiết: {status.with_suffix('.log')}" if left else ""))
                 eng.set_progress("")
                 eng.rev += 1
                 self._multi_run = None             # dọn trạng thái SAU CÙNG (sau khi đã phát thông báo): giao diện thấy 'hết bận' đồng thời với thông báo
@@ -405,7 +476,7 @@ class Api:
         threading.Thread(target=work, daemon=True, name="multi-run").start()
         return {"ok": True, "error": ""}
 
-    def _multi_update(self, set_id, by_name, names, data):
+    def _multi_update(self, set_id, by_name, names, data, round_no=1, is_gif=False):
         """Mỗi ~1s từ MultiRunner: nạp ảnh mới vào Set của giao diện, cập nhật thanh trạng thái + danh sách 'đang chờ'."""
         eng, store = self._engine, self._store
         added = False
@@ -420,7 +491,15 @@ class Api:
             eng.rev += 1
         if eng.multi is not None:
             eng.multi["waiting"] = [[set_id, by_name[n]] for n in data.get("missing", []) if n in by_name]
-        eng.set_progress(f"{data.get('done', 0)}/{data.get('total', len(names))} ảnh · {len(data.get('lanes', []))} luồng")
+        tot = max(1, len(names))
+        now = {o["name"].strip(): o for o in (store.get_set(set_id) or {"objects": []})["objects"]}
+        done_all = sum(1 for n in names if n in now and any(
+            Path(f).is_file() and (not is_gif or Path(f).suffix.lower() == ".gif") for f in now[n].get("files", [])))
+        if eng.multi is not None:
+            eng.multi["log"] = data.get("log", [])
+            eng.multi["lanes"] = data.get("lanes", [])
+            eng.multi["pct"] = round(100.0 * done_all / tot, 1)
+        eng.set_progress(f"{done_all}/{tot} ảnh · {len(data.get('lanes', []))} luồng" + (f" · vòng {round_no}" if round_no > 1 else ""))
         eng.set_status(data.get("message", ""))
 
     # ----------------------------------------------------- tài khoản Gemini (nhiều luồng)
@@ -436,7 +515,7 @@ class Api:
     def account_update(self, acc_id, fields):
         import accounts
         try:
-            accounts.update(acc_id, **{k: v for k, v in (fields or {}).items() if k in ("label", "email", "enabled")})
+            accounts.update(acc_id, **{k: v for k, v in (fields or {}).items() if k in ("label", "email", "enabled", "tier")})
         except KeyError:
             return {"error": "Không thấy tài khoản này."}
         return self.accounts_list()
@@ -491,6 +570,8 @@ class Api:
         return {"ok": not err, "error": err}
 
     def quit(self):
+        if self._multi_run is not None:
+            self._multi_run.cancel()
         os._exit(0)
 
     def js_error(self, msg):
@@ -630,16 +711,25 @@ def main():
     html = (core.RESOURCE_DIR / "ui" / "index.html").read_text(encoding="utf-8")
     main_window = webview.create_window(
         MAIN_WINDOW_TITLE, html=html, js_api=api, width=1480, height=900,
-        min_size=(1100, 700), background_color="#0c0d11", text_select=True, hidden=BACKGROUND)
+        min_size=(1100, 700), background_color="#050812", text_select=True, hidden=BACKGROUND)
     main_ref[0] = main_window
-    main_window.events.closed += lambda: os._exit(0)
+    main_window.events.closed += lambda: api.quit()
     # Chế độ batch chỉ được gửi yêu cầu tạo ảnh SAU khi cả giao diện lẫn trang Gemini đã nạp xong (xem batch.wait_ready).
     import batch
     gemini_window.events.loaded += lambda: batch.READY["gemini"].set()
     main_window.events.loaded += lambda: batch.READY["ui"].set()
 
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AnyImageSet.Desktop.1")
+        except Exception:
+            pass
+    ico_path = core.RESOURCE_DIR / "assets" / "anyimageset.ico"
+    if not ico_path.exists():
+        ico_path = core.RESOURCE_DIR / "assets" / "imageset.ico"
     webview.start(run_control_panel, (gemini_window, api),
-                  private_mode=False, storage_path=str(core.STORAGE_DIR), gui="edgechromium")
+                  private_mode=False, storage_path=str(core.STORAGE_DIR), gui="edgechromium",
+                  icon=str(ico_path) if ico_path.exists() else None)
 
 
 if __name__ == "__main__":

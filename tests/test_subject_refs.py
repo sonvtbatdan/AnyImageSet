@@ -52,7 +52,7 @@ base = E.build_image_prompt(sd, "A quiet hall", False)
 check("Reference images" not in base, "không có chủ thể -> prompt y như cũ")
 check(E.build_image_prompt(sd, "A quiet hall", True) == "\n".join(
     ["Generate an image.", "Subject: A quiet hall",
-     "Art style (apply IDENTICALLY to every image of this set — same rendering, palette, line work, lighting and level of detail): oil painting",
+     "Art style (identical for every image in the set): oil painting",
      E.STYLE_REF_NOTE, "Aspect ratio 16:9."]), "chỉ có ảnh style -> prompt y như cũ (không đổi hành vi cũ)")
 
 subs = [{**SUBJ["horus"]}, {**SUBJ["emp"]}, {**SUBJ["w40k"]}]

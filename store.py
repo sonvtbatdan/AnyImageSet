@@ -35,9 +35,10 @@ def _new_id() -> str:
     return uuid.uuid4().hex[:10]
 
 
-def _atomic_write(path: Path, data):
+def _atomic_write(path: Path, data, compact: bool = False):
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    text = json.dumps(data, ensure_ascii=False, separators=(",", ":") if compact else None, indent=None if compact else 2)
+    tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
 
 
@@ -142,13 +143,14 @@ class Store:
         self.lock = threading.RLock()
         data = _load(SETS_PATH, {"sets": []})
         self.sets = data.get("sets", []) if isinstance(data, dict) else []
+        self._set_index = {s["id"]: s for s in self.sets if isinstance(s, dict) and "id" in s}
         saved = _load(SETTINGS_PATH, {})
         self.settings = {**DEFAULT_SETTINGS, **(saved if isinstance(saved, dict) else {})}
 
     # -- lưu
     def save(self):
         with self.lock:
-            _atomic_write(SETS_PATH, {"sets": self.sets})
+            _atomic_write(SETS_PATH, {"sets": self.sets}, compact=True)
 
     def save_settings(self):
         with self.lock:
@@ -162,9 +164,13 @@ class Store:
     # -- tra cứu
     def get_set(self, set_id):
         with self.lock:
-            for s in self.sets:
-                if s["id"] == set_id:
-                    return s
+            s = self._set_index.get(set_id)
+            if s is not None:
+                return s
+            for item in self.sets:
+                if item["id"] == set_id:
+                    self._set_index[set_id] = item
+                    return item
         return None
 
     def get_object(self, set_id, obj_id):
@@ -176,19 +182,39 @@ class Store:
                 return o
         return None
 
+    def resolve_style_ref(self, s: dict) -> str:
+        """Tìm ảnh style_ref ngay cả khi thư mục app vừa đổi tên/di chuyển."""
+        if not s:
+            return ""
+        raw = s.get("style_ref") or ""
+        if raw and Path(raw).is_file():
+            return str(raw)
+        candidates = []
+        if raw:
+            candidates.append(REFS_DIR / Path(raw).name)
+        if s.get("id"):
+            candidates.append(REFS_DIR / f"{s['id']}.png")
+        for c in candidates:
+            if c.is_file():
+                return str(c)
+        return ""
+
     # -- Set
     def create_set(self, name: str) -> dict:
         with self.lock:
             name = name.strip()
             s = {"id": _new_id(), "name": name, "style": "", "style_ref": "",
                  "use_ref": True, "ratio": "1:1", "prefix": "", "suffix": "",
-                 "objects": []}
+                 "format": "image", "raw": False, "need": "free", "transparent": False, "objects": []}
             self.sets.append(s)
+            self._set_index[s["id"]] = s
             self.save()
             return s
 
     def update_set(self, set_id, **fields) -> bool:
-        allowed = {"name", "style", "use_ref", "ratio", "prefix", "suffix"}
+        allowed = {"name", "style", "use_ref", "ratio", "prefix", "suffix", "format", "raw", "need", "transparent"}
+        if "format" in fields and fields["format"] not in ("image", "gif"):
+            fields = {k: v for k, v in fields.items() if k != "format"}
         with self.lock:
             s = self.get_set(set_id)
             if not s:
@@ -205,9 +231,11 @@ class Store:
             if not s:
                 return False
             self.sets.remove(s)
-            if s.get("style_ref"):
+            self._set_index.pop(set_id, None)
+            ref = self.resolve_style_ref(s)
+            if ref:
                 try:
-                    Path(s["style_ref"]).unlink(missing_ok=True)
+                    Path(ref).unlink(missing_ok=True)
                 except OSError:
                     pass
             self.save()
@@ -239,9 +267,10 @@ class Store:
             s = self.get_set(set_id)
             if not s:
                 return
-            if s.get("style_ref"):
+            ref = self.resolve_style_ref(s)
+            if ref:
                 try:
-                    Path(s["style_ref"]).unlink(missing_ok=True)
+                    Path(ref).unlink(missing_ok=True)
                 except OSError:
                     pass
             s["style_ref"] = ""

@@ -16,6 +16,7 @@ import json
 import queue
 import random
 import re
+import shutil
 import threading
 import time
 from datetime import datetime
@@ -25,7 +26,7 @@ from PIL import Image
 
 import core_gemini as core
 from core_gemini import DOWNLOADS, get_output_dir, safe_name
-from gemini_driver import run_js
+from gemini_driver import MEDIA_GIF, MEDIA_IMAGE, run_js
 
 DOWNLOAD_TRIES, DOWNLOAD_WAIT = 3, 25
 FULL_RES_MIN_EDGE = 1024
@@ -33,14 +34,22 @@ BG_RETRY_DELAY_S = 90
 BG_RETRY_MAX = 6
 PACE_IMAGE = (25.0, 70.0)
 REF_IMAGE_MAX_EDGE = 1280
-MAIN_WINDOW_TITLE = "ImageSet" + core.PROFILE_TAG
+MAIN_WINDOW_TITLE = "AnyImageSet" + core.PROFILE_TAG
+
+GIF_TRIES = 3                # số lần thử tạo GIF (chat mới mỗi lần) khi Gemini trả chữ thay vì GIF
+GIF_TIMEOUT_S = 360          # GIF (Gemini Omni) đo thật ~35s; chừa rộng cho lúc Gemini chậm
+FORMATS = ("image", "gif")   # set["format"]: "image" (mặc định, PNG) | "gif" (ảnh động ~3s của Gemini Omni)
+
+
+def set_format(set_data) -> str:
+    f = (set_data or {}).get("format") or "image"
+    return f if f in FORMATS else "image"
+
 
 SELECTOR_ERRORS = ("NO_INPUT_FOUND", "NO_SEND_BUTTON", "NO_DOWNLOAD_BUTTON", "NO_RESPONSE")
 
-STYLE_REF_NOTE = ("An image is attached as the STYLE REFERENCE for this whole set. "
-                  "Reproduce its art style exactly — rendering technique, colour palette, "
-                  "line quality, shading, lighting and level of detail. Use it for style "
-                  "ONLY: do not copy its subject, pose or composition.")
+STYLE_REF_NOTE = ("Attached image = STYLE REFERENCE: copy its art style exactly (technique, palette, lines, "
+                  "lighting, detail) but NOT its subject, pose or composition.")
 
 # Gemini thỉnh thoảng từ chối vẽ vì "interests of third-party content providers".
 # Việc này KHÔNG ổn định: cùng một prompt lúc chặn lúc không.
@@ -51,7 +60,8 @@ REFUSAL_HINTS = (
 # Hết hạn mức trong ngày: thử lại bao nhiêu lần cũng vô ích, phải dừng cả loạt.
 QUOTA_HINTS = (
     "limit resets", "check your usage", "usage limit", "reached your limit",
-    "hạn mức", "giới hạn", "đặt lại",
+    "hạn mức", "đạt đến giới hạn", "giới hạn tạo ảnh", "giới hạn sử dụng", "vượt quá giới hạn",
+    "đặt lại vào", "đặt lại sau",
 )
 
 
@@ -65,15 +75,18 @@ def looks_like_quota(text):
     return any(h in low for h in QUOTA_HINTS)
 
 
-SUBJECT_KIND_EN = {"character": "CHARACTER", "setting": "SETTING"}
+TRANSPARENT_NOTE = ("Output a PNG with a REAL transparent background (alpha = 0 everywhere outside the artwork): no backdrop, "
+                    "no checkerboard pattern, no floor, no cast shadow on the background.")
+
+SUBJECT_KIND_EN = {"character": "CHARACTER", "setting": "SETTING", "extra": "REFERENCE"}
 MAX_SUBJECT_IMAGES = 8             # tổng ảnh nhân vật/bối cảnh đính cho MỘT ảnh (Gemini nhận ≤10 ảnh/prompt, chừa chỗ cho ảnh style)
 SUBJECT_IMAGE_MAX_EDGE = 1024      # ảnh tham khảo chủ thể thu nhỏ về cỡ này trước khi dán (dán nhiều ảnh nên giữ nhẹ)
 
-SUBJECT_REF_RULE = ("For each CHARACTER / SETTING reference: draw that exact subject so it is clearly recognisable from its "
-                    "reference images — same face, build, armour or clothing, colours, markings and silhouette (a vehicle: same "
-                    "shape, livery and design details; a place: same architecture, landmarks, palette and atmosphere). Render it "
-                    "in the art style above, in the pose, action and composition described under Subject. Never copy a "
-                    "CHARACTER reference's own pose, framing or background; a SETTING reference is the environment to recreate.")
+SCENE_REF_RULE = ("REFERENCE images are the author's own pictures for THIS scene: follow them closely for what the scene shows (subjects, props, "
+                  "setting, mood, composition) while redrawing everything in the art style.")
+SUBJECT_REF_RULE = ("Draw each reference subject recognisably (face, build, armour/clothing, colours, markings, silhouette; "
+                    "vehicle/place: same design and look) in the art style, with the pose and composition from Subject. "
+                    "Never copy a CHARACTER reference's pose or background; a SETTING reference is the environment.")
 
 
 def subject_ref_block(subjects, first_index=1) -> str:
@@ -92,16 +105,22 @@ def subject_ref_block(subjects, first_index=1) -> str:
             notes.append(f'"{s["label"]}": {" ".join(s["desc"].split())}')
     if not order:
         return ""
-    head = "Reference images are attached in this order: " + ("image 1 = STYLE reference; " if first_index > 1 else "") + "; ".join(order) + "."
+    head = "Reference images: " + ("image 1 = STYLE reference; " if first_index > 1 else "") + "; ".join(order) + "."
     out = [head, SUBJECT_REF_RULE]
+    if any(s.get("kind") == "extra" and s.get("images") for s in subjects or []):
+        out.append(SCENE_REF_RULE)
     if notes:
-        out.append("Reference notes — " + " ".join(f"{n}." if not n.endswith(".") else n for n in notes))
+        out.append("Notes — " + " ".join(f"{n}." if not n.endswith(".") else n for n in notes))
     return "\n".join(out)
 
 
 def build_image_prompt(set_data: dict, obj_prompt: str, has_ref: bool, subjects=None) -> str:
     """Prompt cuối gửi Gemini. Dùng chung cho cả 'xem trước prompt' ở giao diện. `subjects` (tuỳ chọn, chỉ batch dùng):
-    nhân vật/bối cảnh có ảnh tham khảo đính kèm sau ảnh style — xem subject_ref_block."""
+    nhân vật/bối cảnh có ảnh tham khảo đính kèm sau ảnh style — xem subject_ref_block.
+    Set format "gif": vẫn là prompt ẢNH TĨNH (giữ tỉ lệ khung); sau khi có ảnh sạch, engine đưa ngược lên Gemini ở chế độ GIF (xem _animate_and_save)
+    (kiểu "Create a GIF." trong prompt và nút "Tạo ảnh động" trên ảnh đều bỏ: nút làm watermark chồng nhau)."""
+    if set_data.get("raw"):   # spec "raw": true = gửi ĐÚNG prompt của object (ảnh đính kèm vẫn dán), không chèn chữ nào
+        return obj_prompt.strip()
     style = (set_data.get("style") or "").strip()
     parts = ["Generate an image."]
     subject = " ".join(p for p in (set_data.get("prefix", "").strip(),
@@ -109,13 +128,14 @@ def build_image_prompt(set_data: dict, obj_prompt: str, has_ref: bool, subjects=
                                    set_data.get("suffix", "").strip()) if p)
     parts.append(f"Subject: {subject}")
     if style:
-        parts.append("Art style (apply IDENTICALLY to every image of this set — same "
-                     f"rendering, palette, line work, lighting and level of detail): {style}")
+        parts.append(f"Art style (identical for every image in the set): {style}")
     if has_ref:
         parts.append(STYLE_REF_NOTE)
     block = subject_ref_block(subjects, 2 if has_ref else 1)
     if block:
         parts.append(block)
+    if set_data.get("transparent"):
+        parts.append(TRANSPARENT_NOTE)
     parts.append(f"Aspect ratio {set_data.get('ratio') or '1:1'}.")
     return "\n".join(parts)
 
@@ -129,7 +149,8 @@ class Job:
         self.prompt = obj["prompt"]
         # Đóng băng lúc xếp việc: đổi style giữa chừng không ảnh hưởng việc đã xếp.
         self.set_snapshot = {k: set_data.get(k, "") for k in
-                             ("id", "name", "style", "ratio", "prefix", "suffix")}
+                             ("id", "name", "style", "ratio", "prefix", "suffix", "format", "raw", "transparent")}
+        self.media = MEDIA_GIF if set_format(set_data) == "gif" else MEDIA_IMAGE
         self.ref_image = ref_image
         self.subjects = subjects or []     # [{'label','kind','desc','images':[PIL]}] — ảnh nhân vật/bối cảnh (chỉ chế độ batch)
 
@@ -157,8 +178,11 @@ class Engine:
         self.logged_in = None
         self.gemini_visible = False
         self.pending_full = []
+        self.provided_stills = {}          # {tên object: đường dẫn ảnh tĩnh CÓ SẴN} (batch spec.stills, format gif): bỏ bước vẽ, đi thẳng sang tạo GIF
+        self.motion_hints = {}             # {tên object: mô tả chuyển động viết sẵn} (batch spec.motions); thiếu thì Gemini tự mô tả từ ảnh
         self._last_image_call = 0.0
         self._lock = threading.Lock()
+        self._bg_full_lock = threading.Lock()
         self._current_key = None           # (set_id, obj_id) đang chạy
         self._queued_keys = []
         # Tạo ảnh NHIỀU TÀI KHOẢN từ giao diện (main.Api): {"set_id", "waiting": [[set_id, obj_id]...]} khi đang chạy, None khi không.
@@ -184,6 +208,8 @@ class Engine:
     def snapshot(self):
         with self._lock:
             events, self.events = self.events, []
+            queued_keys = [list(k) for k in self._queued_keys]
+            cur_key = list(self._current_key) if self._current_key else None
         m = self.multi
         return {
             "busy": self.busy or bool(m),
@@ -191,9 +217,12 @@ class Engine:
             "paused": not self.resume_event.is_set(),
             "status": self.status,
             "progress": self.progress,
+            "pct": m.get("pct") if m else None,
+            "lanes": list(m.get("lanes", [])) if m else [],
+            "log": list(m.get("log", [])) if m else [],
             "queued": self.job_queue.qsize() + (len(m["waiting"]) if m else 0),
-            "running": list(self._current_key) if self._current_key else None,
-            "waiting": [list(k) for k in self._queued_keys] + (list(m["waiting"]) if m else []),
+            "running": cur_key,
+            "waiting": queued_keys + (list(m["waiting"]) if m else []),
             "logged_in": self.logged_in,
             "gemini_visible": self.gemini_visible,
             "rev": self.rev,
@@ -277,17 +306,19 @@ class Engine:
             return "Object chưa có prompt: " + ", ".join(empty[:5])
         ref = self._load_ref(s)
         self.cancel_flag.clear()
-        for o in objs:
-            self.job_queue.put(Job(s, o, ref, self._load_subjects(self.subject_refs.get(o["id"]))))
-            self._queued_keys.append((s["id"], o["id"]))
+        with self._lock:
+            for o in objs:
+                self.job_queue.put(Job(s, o, ref, self._load_subjects(self.subject_refs.get(o["id"]))))
+                self._queued_keys.append((s["id"], o["id"]))
         self.set_status(f"Đã xếp hàng {len(objs)} object.")
         return ""
 
     def _load_ref(self, s):
-        if not (s.get("use_ref") and s.get("style_ref")):
+        ref_path = self.store.resolve_style_ref(s) if hasattr(self.store, "resolve_style_ref") else s.get("style_ref")
+        if not (s.get("use_ref") and ref_path):
             return None
         try:
-            img = Image.open(s["style_ref"])
+            img = Image.open(ref_path)
             img.load()
             img = img.convert("RGB")
             img.thumbnail((REF_IMAGE_MAX_EDGE, REF_IMAGE_MAX_EDGE))
@@ -307,12 +338,14 @@ class Engine:
                 if total >= MAX_SUBJECT_IMAGES:
                     break
                 try:
-                    key = (str(path), Path(path).stat().st_mtime_ns, SUBJECT_IMAGE_MAX_EDGE)
+                    edge = 0 if sp.get("full") else SUBJECT_IMAGE_MAX_EDGE   # "full": true = đính ảnh nguyên cỡ, không thu nhỏ
+                    key = (str(path), Path(path).stat().st_mtime_ns, edge)
                     img = self._subject_img_cache.get(key)
                     if img is None:
                         with Image.open(path) as raw:
                             img = raw.convert("RGB")
-                        img.thumbnail((SUBJECT_IMAGE_MAX_EDGE, SUBJECT_IMAGE_MAX_EDGE))
+                        if edge:
+                            img.thumbnail((edge, edge))
                         self._subject_img_cache[key] = img
                 except (OSError, ValueError):
                     self.emit("warn", "Không đọc được ảnh tham khảo",
@@ -334,7 +367,8 @@ class Engine:
                 self.job_queue.task_done()
             except queue.Empty:
                 break
-        self._queued_keys.clear()
+        with self._lock:
+            self._queued_keys.clear()
         self.set_status("Đã yêu cầu dừng sau khi xong ảnh hiện tại.")
 
     def resume(self):
@@ -361,16 +395,18 @@ class Engine:
                 if self.cancel_flag.is_set():
                     break
             key = (job.set_id, job.obj_id)
-            if key in self._queued_keys:
-                self._queued_keys.remove(key)
-            self._current_key = key
+            with self._lock:
+                if key in self._queued_keys:
+                    self._queued_keys.remove(key)
+                self._current_key = key
             try:
                 self.busy = True
                 self._run_job(job)
             except Exception as exc:  # noqa: BLE001
                 self.set_status(f"Lỗi: {exc}")
             finally:
-                self._current_key = None
+                with self._lock:
+                    self._current_key = None
                 self.job_queue.task_done()
                 if self.job_queue.empty():
                     self.busy = False
@@ -396,8 +432,32 @@ class Engine:
             self.set_progress(f"Nghỉ {int(left) + 1}s trước prompt kế tiếp…")
             time.sleep(min(0.5, left))
 
-    def _ask_text(self, prompt, **kwargs):
+    def _ask_text(self, prompt, prefer_flash=False, images=None, **kwargs):
+        """Hỏi chữ trong chat mới. prefer_flash: chọn mô hình Flash (không có thì Flash Lite) trước khi hỏi; kết quả chọn ở self.model_info
+        (không chọn được thì vẫn hỏi bằng mô hình mặc định của tài khoản).
+        images: danh sách đường dẫn ảnh ĐÍNH KÈM vào câu hỏi (dán vào ô soạn thảo trước khi gửi) — Gemini nhìn ảnh rồi trả lời chữ. Đính không
+        được thì DỪNG (trả lỗi), không hỏi thiếu ảnh: câu trả lời sẽ sai mà không ai biết."""
         self.driver.new_chat()
+        if prefer_flash:
+            try:
+                self.model_info = self.driver.select_model()
+            except Exception as exc:  # noqa: BLE001 - chọn mô hình hỏng không được làm hỏng câu hỏi
+                self.model_info = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        if images:
+            pics = []
+            for path in images:
+                try:
+                    with Image.open(path) as raw:
+                        im = raw.convert("RGB")
+                    im.thumbnail((REF_IMAGE_MAX_EDGE, REF_IMAGE_MAX_EDGE))
+                    pics.append(im)
+                except (OSError, ValueError):
+                    pass
+            if not pics:
+                return {"ok": False, "error": "ASK_IMAGE_UNREADABLE: không đọc được ảnh đính kèm câu hỏi"}
+            attach = self._paste_ref_images(pics)
+            if not attach.get("ok"):
+                return {"ok": False, "error": f"ASK_IMAGE_ATTACH_FAILED: {attach.get('error')}"}
         return self.driver.ask_text(prompt, **kwargs)
 
     def _ask_image(self, prompt, label="", ref_image=None, extra_images=None, **kwargs):
@@ -425,6 +485,7 @@ class Engine:
         prev = core.foreground_hwnd()
         raised = False
         try:
+          with core.clipboard_lock():                            # clipboard chỉ có một: các ImageSet song song (mỗi tài khoản một tiến trình) dán lần lượt
             for img in images:
                 if not core.set_clipboard_image(img):
                     return {"ok": False, "error": "CLIPBOARD_SET_FAILED"}
@@ -446,28 +507,6 @@ class Engine:
             if raised and not core.restore_foreground(prev):
                 core.raise_window_by_title(MAIN_WINDOW_TITLE)
 
-    def _paste_ref_image(self, image) -> dict:
-        """Đưa ảnh lên clipboard Windows rồi bắn Ctrl+V THẬT vào đúng lúc cửa sổ
-        Gemini có OS focus (input[type=file] của Gemini không dò được bằng JS).
-        Cửa sổ Gemini đang ở alpha=0 nên đưa lên foreground không hiện ra."""
-        if not core.set_clipboard_image(image):
-            return {"ok": False, "error": "CLIPBOARD_SET_FAILED"}
-        focus = self.driver.focus_input()
-        if not focus.get("ok"):
-            return focus
-        if not core.gemini_hwnd():
-            return {"ok": False, "error": "NO_GEMINI_WINDOW"}
-        if not self.driver.paste_cdp():                          # xem _paste_ref_images
-            core.raise_gemini_window()
-            time.sleep(0.3)
-            sent = core.send_ctrl_v()
-            time.sleep(0.3)
-            core.raise_window_by_title(MAIN_WINDOW_TITLE)
-            if not sent:
-                return {"ok": False, "error": "GEMINI_NOT_FOREGROUND"}
-        time.sleep(1.2)
-        return {"ok": True}
-
     def _make_safe_prompt(self, base: str):
         """Nhờ Gemini viết lại prompt bỏ danh từ riêng nhưng giữ chi tiết hình ảnh."""
         ask = ("Rewrite the following image prompt so that it contains NO proper nouns: "
@@ -487,12 +526,27 @@ class Engine:
         if self.cancel_flag.is_set():
             return
         label = job.label()
+        given = self.provided_stills.get(job.name) if job.media == MEDIA_GIF else None
+        if given and Path(given).is_file():
+            out_dir = self._out_dir(job)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            path = out_dir / f"{safe_name(job.name)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+            shutil.copyfile(given, path)
+            self.store.add_file(job.set_id, job.obj_id, path)
+            gif = self._animate_and_save(job, path, "")
+            if gif is not None:
+                self.store.add_file(job.set_id, job.obj_id, gif)
+                self.rev += 1
+                self.set_status(f"Xong: {label}")
+                self.set_progress("")
+            return
         self.set_progress(f"Đang tạo ảnh: {label}")
         has_ref = job.ref_image is not None
         image_prompt = build_image_prompt(job.set_snapshot, job.prompt, has_ref, job.subjects)
         extra = job.subject_images()
 
-        res = self._ask_image(image_prompt, label=label, timeout=300,
+        timeout = 300                      # luôn vẽ ẢNH TĨNH trước (GIF làm sau từ ảnh đã khử watermark, xem _animate_and_save)
+        res = self._ask_image(image_prompt, label=label, timeout=timeout, media=MEDIA_IMAGE,
                               cancel=self.cancel_flag.is_set, ref_image=job.ref_image, extra_images=extra)
 
         # Gemini trả lời bằng CHỮ thay vì vẽ: từ chối bản quyền -> viết lại bỏ tên
@@ -501,8 +555,9 @@ class Engine:
                 and not self.cancel_flag.is_set()):
             self._log_refusal(job, image_prompt, res.get("text"))
             if looks_like_quota(res.get("text")):
-                self.job_queue.put(job)
-                self._queued_keys.insert(0, (job.set_id, job.obj_id))
+                with self._lock:
+                    self.job_queue.put(job)
+                    self._queued_keys.insert(0, (job.set_id, job.obj_id))
                 self._on_quota_exhausted(res.get("text", ""))
                 return
             if looks_like_refusal(res.get("text")):
@@ -511,7 +566,7 @@ class Engine:
                     image_prompt = build_image_prompt(job.set_snapshot, safe, has_ref, job.subjects)
             else:
                 self.set_progress(f"Không ra ảnh, thử lại: {label}")
-            res = self._ask_image(image_prompt, label=label, timeout=300,
+            res = self._ask_image(image_prompt, label=label, timeout=timeout, media=MEDIA_IMAGE,
                                   cancel=self.cancel_flag.is_set, ref_image=job.ref_image, extra_images=extra)
             if not res.get("ok") and res.get("error") == "NO_IMAGE_IN_RESPONSE":
                 self._log_refusal(job, image_prompt, res.get("text"))
@@ -531,6 +586,12 @@ class Engine:
             return
         self.store.add_file(job.set_id, job.obj_id, path)
         self.rev += 1
+        if job.media == MEDIA_GIF:
+            gif = self._animate_and_save(job, path, image_prompt)
+            if gif is None:
+                return
+            self.store.add_file(job.set_id, job.obj_id, gif)       # GIF thêm SAU ảnh tĩnh -> là "ảnh mới nhất" của object
+            self.rev += 1
         self.set_status(f"Xong: {label}")
         self.set_progress("")
 
@@ -574,21 +635,157 @@ class Engine:
             })
             self.set_status(f"{job.name}: đang lưu bản xem trước, sẽ tải bản gốc ngầm sau.")
 
-        if self.store.settings.get("watermark", True):
-            core.remove_watermark(path)
+        self._clean_watermark(path)
+        if job.set_snapshot.get("transparent") and not any(p["path"] == path for p in self.pending_full):
+            self._check_alpha(job, path)
 
         self._log_prompt(out_dir, job, path, image_prompt, chat_path)
         return path
 
-    def _fetch_full_res(self, job, out_dir, base):
+    def _clean_watermark(self, path):
+        if not self.store.settings.get("watermark", True):
+            return
+        try:
+            core.remove_watermark(path)
+        except ImportError:
+            self.emit("warn", "Chưa khử được watermark",
+                      "Thiếu thư viện numpy. Chạy: .venv\\Scripts\\python.exe -m pip install -r requirements.txt")
+
+    def _check_alpha(self, job, path):
+        """Gemini có khi vẽ ô caro GIẢ thay vì nền trong suốt: báo để người dùng biết."""
+        try:
+            with Image.open(path) as im:
+                if im.mode == "P" and "transparency" in im.info:
+                    im = im.convert("RGBA")
+                elif im.mode == "LA":
+                    im = im.convert("RGBA")
+                real = "A" in im.getbands() and im.getchannel("A").getextrema()[0] == 0
+        except (OSError, ValueError):
+            return
+        if not real:
+            self.emit("warn", "Nền không trong suốt thật",
+                      f"{job.name}: file không có pixel alpha = 0. Kiểm tra tài khoản này có đúng là Pro không.")
+
+    MOTION_ASK = ("Study this image, then write an animation brief for turning it into a short seamless looping GIF. Output ONE paragraph, "
+                  "English, max 50 words (2-3 short sentences), no preamble, no markdown, no questions. Describe ONLY gentle natural motion of elements that already "
+                  "exist in the image (name each element and how it moves, e.g. water ripples, smoke rising, leaves swaying, a creature breathing). "
+                  "Static camera; framing and every element's place stay the same; no new objects; no text or letters.")
+    FALLBACK_MOTION = "Very gentle ambient motion of the existing elements (water, smoke, clouds, foliage, breathing creatures); static camera."
+
+    def _write_motion(self, still_path):
+        """Nhờ Gemini NHÌN ảnh tĩnh (đã khử watermark) rồi viết mô tả chuyển động. Hỏng -> mô tả chung (không dừng việc)."""
+        for _ in range(2):
+            res = self._ask_text(self.MOTION_ASK, images=[str(still_path)], timeout=150, cancel=self.cancel_flag.is_set)
+            text = re.sub(r"\s+", " ", re.sub(r"```[a-zA-Z]*", "", (res.get("text") or ""))).strip(" \"'`")
+            if res.get("ok") and len(text) > 20 and not re.search(r"encountered an error|try again|can't|cannot|unable to|high traffic|capacity|sorry", text, re.I):
+                return text[:900]
+            if self.cancel_flag.is_set():
+                break
+        return self.FALLBACK_MOTION
+
+    def _gif_prompt(self, motion):
+        # PHẢI mở đầu bằng "Create a GIF." — đo thật: "Animate this image into a GIF…" làm Gemini trả lời chữ "không tạo được GIF" dù đã chọn đúng công cụ GIF.
+        return ("Create a GIF. Subject: the attached image, animated as a seamless loop. Keep the composition, framing, colours and art style "
+                "identical to the image; static camera. Motion: " + motion + " The last frame must flow straight back into the first. "
+                "No text, no letters, no logos, no watermark, no new objects.")
+
+    def _ask_gif(self, still_path, prompt):
+        """Chat MỚI -> chọn "+" > Tạo hình ảnh > Định dạng > GIF -> dán ảnh tĩnh SẠCH (đã khử watermark) -> gửi prompt -> chờ GIF."""
+        self._pace()
+        try:
+            chat = self.driver.new_chat()
+            if not chat.get("ok"):
+                self.set_status(f"không mở được chat mới ({chat.get('error')}).")
+            try:
+                with Image.open(still_path) as raw:
+                    pic = raw.convert("RGB")
+            except (OSError, ValueError):
+                return {"ok": False, "error": "STILL_UNREADABLE"}
+            pic.thumbnail((REF_IMAGE_MAX_EDGE, REF_IMAGE_MAX_EDGE))
+            attach = self._paste_ref_images([pic])
+            if not attach.get("ok"):
+                return attach
+            tool = self.driver.select_gif_tool()               # thứ tự: dán ảnh -> chọn GIF (người dùng chỉ định); chọn GIF rồi mới dán ảnh thì Gemini trả lời bằng chữ 'không tạo được GIF'
+            if not tool.get("ok"):
+                return tool
+            return self.driver.ask_image(prompt, timeout=GIF_TIMEOUT_S, media=MEDIA_GIF, cancel=self.cancel_flag.is_set)
+        finally:
+            self._last_image_call = time.monotonic()
+
+    def _animate_and_save(self, job, still_path, image_prompt):
+        """Luồng GIF: ảnh tĩnh đã lưu + khử watermark -> Gemini nhìn ảnh viết mô tả chuyển động (hoặc spec.motions) -> đưa ảnh sạch ngược lên
+        Gemini ở chế độ GIF -> tải GIF -> khử watermark GIF. Lỗi -> None (đã báo); hết hạn mức -> xếp việc lại + dừng như ảnh thường."""
+        label = job.label()
+        motion = (self.motion_hints.get(job.name) or "").strip()
+        if not motion:
+            self.set_progress(f"Đang viết mô tả chuyển động: {label}")
+            motion = self._write_motion(still_path)
+        prompt = self._gif_prompt(motion)
+        res = {}
+        for attempt in range(1, GIF_TRIES + 1):             # Gemini hay trả chữ "không tạo được GIF"/"gặp lỗi" ngẫu nhiên: thử lại chat mới
+            self.set_progress(f"Đang tạo ảnh động ({attempt}/{GIF_TRIES}): {label}")
+            res = self._ask_gif(still_path, prompt)
+            if res.get("ok") or self.cancel_flag.is_set() or looks_like_quota(res.get("text") or "") or res.get("error") not in ("NO_IMAGE_IN_RESPONSE", "TIMEOUT_IMAGE"):
+                break
+        if not res.get("ok"):
+            text = (res.get("text") or "").strip()
+            if looks_like_quota(text):
+                with self._lock:
+                    self.job_queue.put(job)
+                    self._queued_keys.insert(0, (job.set_id, job.obj_id))
+                self._on_quota_exhausted(text)
+                return None
+            msg = f"{label}: tạo ảnh động lỗi ({res.get('error')})"
+            if text:
+                msg += f" — Gemini trả lời: {text[:160]}"
+            try:
+                still_path.with_name(still_path.stem + "_gif_fail.txt").write_text(
+                    "\n".join([str(res.get("error")), text, "", "PROMPT:", prompt]), encoding="utf-8")
+            except OSError:
+                pass
+            self._report_error(msg, res.get("error"))
+            return None
+        gif = self._save_gif(job, still_path.parent, still_path.stem, prompt, self.driver.chat_path())
+        if gif is None:
+            self._report_error(f"{label}: Gemini đã tạo GIF nhưng không tải được file .gif về "
+                               f"({getattr(self, '_last_gif_error', '?')}).", "NO_DOWNLOAD_BUTTON_GIF")
+            return None
+        self.set_status(f"Xong: {label}")
+        self.set_progress("")
+        return gif
+
+    def _save_gif(self, job, out_dir, base, image_prompt, chat_path):
+        """GIF chỉ lấy được qua nút "Tải ảnh GIF xuống" (bản xem trước là blob: không đọc lại được, canvas thì mất chuyển động).
+        Tải không được -> None (object coi như còn thiếu, lượt sau tạo lại). Khử watermark GIF bằng bản tool biết GIF."""
+        self._last_gif_error = ""
+        downloaded, click = self._fetch_full_res(job, out_dir, base, ext=".gif", media=MEDIA_GIF)
+        path = Path(downloaded) if downloaded else None
+        if not path or not path.exists():
+            self._log_download_failure(job, click)
+            self._last_gif_error = (click.get("error") if not click.get("ok") else
+                                    f"đã bấm nút tải {DOWNLOAD_TRIES} lần nhưng file không về")
+            return None
+        if path.suffix.lower() != ".gif":
+            try:                                        # Gemini đổi định dạng (vd .webp động/.mp4) thì vẫn giữ, chỉ ghi nhận
+                with Image.open(path) as im:
+                    fmt = (im.format or "").lower()
+            except (OSError, ValueError):
+                fmt = "?"
+            self.set_status(f"{job.name}: file tải về là {path.suffix or fmt}, không phải .gif — vẫn giữ nguyên.")
+        if path.suffix.lower() == ".gif":
+            self._clean_watermark(path)
+        self._log_prompt(out_dir, job, path, image_prompt, chat_path)
+        return path
+
+    def _fetch_full_res(self, job, out_dir, base, ext=".png", media=MEDIA_IMAGE):
         """Bấm nút tải và chờ file về, THỬ LẠI vài lần: ảnh vừa tạo xong thì bản
         đầy đủ chưa chắc đã sẵn sàng phía Google."""
         click = {}
         for attempt in range(1, DOWNLOAD_TRIES + 1):
             if self.cancel_flag.is_set():
                 return None, click
-            DOWNLOADS.expect(out_dir, base + ".png")
-            click = self.driver.click_download()
+            DOWNLOADS.expect(out_dir, base + ext)
+            click = self.driver.click_download(media=media)
             if not click.get("ok"):
                 return None, click
             got = DOWNLOADS.wait(timeout=DOWNLOAD_WAIT)
@@ -603,37 +800,43 @@ class Engine:
     def _retry_pending_full(self):
         """Quay lại từng đoạn chat cũ tải nốt bản gốc thay cho ảnh 1024px. Chỉ chạy
         khi hàng đợi rỗng — điều hướng giữa chừng sẽ phá luồng đang chạy."""
-        if not self.pending_full or self.cancel_flag.is_set():
+        if not self.pending_full or self.cancel_flag.is_set() or not self.job_queue.empty():
             return
-        if not self.job_queue.empty():
-            return
-        todo = list(self.pending_full)
-        self.pending_full.clear()
-        left = []
-        for index, item in enumerate(todo, 1):
-            if self.cancel_flag.is_set() or not self.job_queue.empty():
-                left.append(item)
-                continue
-            self.set_progress(f"Tải bản gốc ngầm {index}/{len(todo)}: {item['name']}")
-            if self._pull_full_res(item):
-                self.set_status(f"{item['name']}: đã thay bằng bản gốc.")
-            else:
-                item["tries"] = item.get("tries", 0) + 1
-                left.append(item)
-        self.set_progress("")
-
-        again = [it for it in left if it.get("tries", 0) < BG_RETRY_MAX]
-        gave_up = [it for it in left if it.get("tries", 0) >= BG_RETRY_MAX]
-        self.pending_full = again
-        for item in gave_up:
-            self.emit("warn", "Chỉ có bản xem trước",
-                      f"{item['name']}: không tải được bản gốc ({item['reason']}). "
-                      f"Ảnh 1024px đã lưu ở {Path(item['path']).name}.")
-        if again:
-            self.set_status(f"{len(again)} ảnh chưa có bản gốc — sẽ thử lại ngầm.")
+        if not self._bg_full_lock.acquire(blocking=False):
             timer = threading.Timer(BG_RETRY_DELAY_S, self._background_retry_tick)
             timer.daemon = True
             timer.start()
+            return
+        try:
+            todo = list(self.pending_full)
+            self.pending_full.clear()
+            left = []
+            for index, item in enumerate(todo, 1):
+                if self.cancel_flag.is_set() or not self.job_queue.empty():
+                    left.append(item)
+                    continue
+                self.set_progress(f"Tải bản gốc ngầm {index}/{len(todo)}: {item['name']}")
+                if self._pull_full_res(item):
+                    self.set_status(f"{item['name']}: đã thay bằng bản gốc.")
+                else:
+                    item["tries"] = item.get("tries", 0) + 1
+                    left.append(item)
+            self.set_progress("")
+
+            again = [it for it in left if it.get("tries", 0) < BG_RETRY_MAX]
+            gave_up = [it for it in left if it.get("tries", 0) >= BG_RETRY_MAX]
+            self.pending_full = again
+            for item in gave_up:
+                self.emit("warn", "Chỉ có bản xem trước",
+                          f"{item['name']}: không tải được bản gốc ({item['reason']}). "
+                          f"Ảnh 1024px đã lưu ở {Path(item['path']).name}.")
+            if again:
+                self.set_status(f"{len(again)} ảnh chưa có bản gốc — sẽ thử lại ngầm.")
+                timer = threading.Timer(BG_RETRY_DELAY_S, self._background_retry_tick)
+                timer.daemon = True
+                timer.start()
+        finally:
+            self._bg_full_lock.release()
 
     def _background_retry_tick(self):
         if self.cancel_flag.is_set() or not self.pending_full:
@@ -660,7 +863,9 @@ class Engine:
         if not got or not Path(got).exists():
             return False
         new_path = Path(got)
-        if new_path.stat().st_size <= target.stat().st_size:
+        if target.exists() and new_path.stat().st_size <= target.stat().st_size:
+            if new_path != target:
+                new_path.unlink(missing_ok=True)
             return False                # không to hơn thì chẳng phải bản gốc
         if new_path != target:
             try:
@@ -668,8 +873,7 @@ class Engine:
                 new_path.replace(target)
             except OSError:
                 target = new_path
-        if self.store.settings.get("watermark", True):
-            core.remove_watermark(target)
+        self._clean_watermark(target)
         self.store.replace_file(item["set_id"], item["obj_id"], item["path"], target)
         self.rev += 1
         return True

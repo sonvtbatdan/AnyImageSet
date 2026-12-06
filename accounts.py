@@ -24,6 +24,25 @@ from core_gemini import APP_DIR
 REGISTRY = APP_DIR / "accounts.json"
 MAIN_ID = "main"
 _ID_RE = re.compile(r"^[a-z0-9]{1,12}$")
+TIERS = ("free", "plus", "pro")          # free: ảnh nhỏ · plus: ảnh lớn · pro: ảnh lớn + nền trong suốt thật + GIF
+
+
+def _tier(x: dict) -> str:
+    """Hạng tài khoản; sổ cũ chỉ có cờ `vip` → vip = plus (chọn lại Pro trong Cài đặt), còn lại = free."""
+    t = str(x.get("tier") or "").lower()
+    return t if t in TIERS else ("plus" if x.get("vip") else "free")
+
+
+def required_tier(spec: dict) -> str:
+    """Hạng THẤP NHẤT làm được việc này. `spec` = spec batch hoặc dict Set: tier/need, format, transparent."""
+    if spec.get("format") == "gif" or spec.get("transparent"):
+        return "pro"
+    t = str(spec.get("tier") or spec.get("need") or "").lower()
+    return t if t in TIERS else "free"
+
+
+def eligible(accts: list, need: str) -> list:
+    return [a for a in accts if TIERS.index(_tier(a)) >= TIERS.index(need)]
 
 
 def profile_of(acc_id: str) -> str:
@@ -50,7 +69,8 @@ def tag_of(acc_id: str) -> str:
 def _norm(x: dict) -> dict:
     aid = str(x.get("id") or "").strip().lower()
     return {"id": aid, "label": " ".join(str(x.get("label") or aid).split())[:40] or aid,
-            "email": " ".join(str(x.get("email") or "").split())[:80], "enabled": bool(x.get("enabled", True))}
+            "email": " ".join(str(x.get("email") or "").split())[:80], "enabled": bool(x.get("enabled", True)),
+            "tier": _tier(x)}
 
 
 def _discover() -> list:
@@ -84,7 +104,7 @@ def load() -> list:
                 seen.add(a["id"])
                 out.append(a)
     if MAIN_ID not in seen:
-        out.insert(0, {"id": MAIN_ID, "label": "Tài khoản chính", "email": "", "enabled": True})
+        out.insert(0, {"id": MAIN_ID, "label": "Tài khoản chính", "email": "", "enabled": True, "tier": "free"})
     else:
         out.sort(key=lambda a: a["id"] != MAIN_ID)
     return out
@@ -126,6 +146,8 @@ def update(acc_id: str, **fields) -> dict:
         a["email"] = " ".join(str(fields["email"]).split())[:80]
     if "enabled" in fields:
         a["enabled"] = bool(fields["enabled"])
+    if fields.get("tier") in TIERS:
+        a["tier"] = fields["tier"]
     save(accts)
     return a
 

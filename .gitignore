@@ -23,3 +23,6 @@ accounts.json
 login.json
 profiles/
 .webview_data_*/
+.multi/
+install_deps.log
+*.log
