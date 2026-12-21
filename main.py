@@ -50,6 +50,7 @@ import webview  # noqa: E402
 from PIL import Image, ImageGrab  # noqa: E402
 
 import core_gemini as core  # noqa: E402
+import splitter  # noqa: E402
 from core_gemini import DOWNLOADS, get_output_dir, safe_name  # noqa: E402
 from engine import Engine, MAIN_WINDOW_TITLE, build_image_prompt  # noqa: E402
 from gemini_driver import GeminiDriver, GEMINI_URL  # noqa: E402
@@ -360,6 +361,43 @@ class Api:
             self._engine.rev += 1
         return {"ok": True}
 
+    # ------------------------------------------------------------ tách asset
+    def pick_split_source(self):
+        path = self._dialog(webview.FileDialog.OPEN,
+                            file_types=("Ảnh (*.png;*.jpg;*.jpeg;*.webp)", "All files (*.*)"))
+        if not path:
+            return {"ok": False, "cancel": True}
+        return self._split_source(path[0])
+
+    def paste_split_source(self):
+        clip = ImageGrab.grabclipboard()
+        if isinstance(clip, list):               # copy FILE trong Explorer
+            return self._split_source(clip[0]) if clip else {"ok": False, "error": "Clipboard không có ảnh."}
+        if not isinstance(clip, Image.Image):
+            return {"ok": False, "error": "Clipboard không có ảnh."}
+        path = Path(tempfile.gettempdir()) / f"anh_dan_{time.strftime('%Y%m%d_%H%M%S')}.png"
+        clip.save(path)
+        return self._split_source(path)
+
+    def _split_source(self, path):
+        info = self.image_info(path)
+        if not info:
+            return {"ok": False, "error": "Không đọc được ảnh."}
+        return {"ok": True, "path": str(path), "thumb": self.image_data(path, 480), **info}
+
+    def split_assets(self, path, text, background=True):
+        if not self._engine:
+            return {"ok": False, "error": "Engine chưa sẵn sàng."}
+        if self._multi_run is not None:
+            return {"ok": False, "error": "Đang tạo ảnh nhiều tài khoản — bấm Dừng hoặc chờ xong."}
+        if not path or not Path(path).is_file():
+            return {"ok": False, "error": "Chọn ảnh tổng thể trước."}
+        assets = splitter.parse_assets(text)
+        if not assets:
+            return {"ok": False, "error": "Liệt kê ít nhất 1 asset cần tách."}
+        self._engine.enqueue_split(path, assets, background)
+        return {"ok": True, "count": len(assets)}
+
     # -------------------------------------------------------------- tạo ảnh
     def preview_prompt(self, set_id, obj_id):
         s = self._store.get_set(set_id)
@@ -565,6 +603,24 @@ class Api:
         self._store.set_setting("output_dir", path[0])
         return {"ok": True, "path": path[0]}
 
+    def portal_state(self):
+        import portal_agent
+        return portal_agent.state()
+
+    def portal_set(self, on):
+        import portal_agent
+        try:
+            return portal_agent.turn(bool(on))
+        except OSError as exc:
+            return {"error": f"Không bật/tắt được cổng web: {exc}"}
+
+    def portal_open(self):
+        import portal_agent
+        url = portal_agent.state().get("url")
+        if url:
+            os.startfile(url)
+        return {"ok": bool(url)}
+
     def forget_session(self):
         err = core.request_session_wipe()
         return {"ok": not err, "error": err}
@@ -680,6 +736,9 @@ def _is_multi_spec() -> bool:
 
 
 def main():
+    if "--portal-agent" in sys.argv:
+        import portal_agent
+        os._exit(portal_agent.main() or 0)
     if "--login" in sys.argv:
         return _login_mode()
     if _is_multi_spec():

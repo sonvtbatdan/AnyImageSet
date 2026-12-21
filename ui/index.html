@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="vi">
+<html lang="vi" spellcheck="false">
 <head>
 <meta charset="utf-8">
 <title>AnyImageSet</title>
@@ -473,6 +473,7 @@
     <div class="set-list" id="setList"></div>
     <div class="side-foot">
       <div class="pill"><span class="dot" id="gDot"></span><span id="gText" style="flex:1">Gemini…</span></div>
+      <button class="btn create sm" id="btnSplit"></button>
       <button class="btn ghost sm" id="btnGemini"></button>
       <div style="display:flex;gap:8px">
         <button class="btn ghost sm" id="btnOutDir" style="flex:1"></button>
@@ -1136,6 +1137,10 @@ async function handleEvents(events) {
       const r = await modal({ title: ev.title, body: ev.body, buttons: [
         { id: 'g', text: 'Mở Gemini', cls: 'ghost' }, { id: 'r', text: 'Tiếp tục', cls: 'resume' }, { id: null, text: 'Đóng', cls: 'ghost' }] });
       if (r === 'g') api().toggle_gemini(); if (r === 'r') api().resume();
+    } else if (ev.kind === 'split_done') {
+      const r = await modal({ title: ev.title, body: ev.body, buttons: [
+        { id: null, text: 'Đóng', cls: 'ghost' }, { id: 'o', text: 'Mở thư mục' }] });
+      if (r === 'o') api().open_file(ev.path);
     } else if (ev.kind === 'warn') await modal({ title: ev.title, body: ev.body });
     else toast(ev.title + (ev.body ? ': ' + ev.body : ''), ev.kind === 'error' ? 'error' : '');
   }
@@ -1179,6 +1184,42 @@ function refreshThumbsInRows() {
     else if (nb) nb.remove();
   }
   lazyThumbs($('tabObjects'));
+}
+
+/* ------------------------------------------------------------ tách asset */
+const SPLIT = { src: null, text: '', bg: true };
+async function openSplit() {
+  const preview = h('div', { class: 'refimg' });
+  const info = h('div', { class: 'hint', style: 'word-break:break-all' });
+  const show = () => {
+    preview.replaceChildren(SPLIT.src ? h('img', { src: SPLIT.src.thumb }) : 'Chưa có ảnh');
+    info.textContent = SPLIT.src ? `${SPLIT.src.name} · ${SPLIT.src.w}×${SPLIT.src.h}` : '';
+  };
+  const load = async fn => {
+    const r = await fn(); if (r.cancel) return;
+    if (!r.ok) return toast(r.error, 'error');
+    SPLIT.src = r; show();
+  };
+  const list = h('textarea', { rows: 8, spellcheck: 'false', placeholder: 'Mỗi dòng một asset, ví dụ:\ncái bàn gỗ\nđèn lồng đỏ\ncon mèo', oninput: e => { SPLIT.text = e.target.value; } });
+  list.value = SPLIT.text;
+  const bg = h('input', { type: 'checkbox', checked: SPLIT.bg, onchange: e => { SPLIT.bg = e.target.checked; } });
+  show();
+  const node = h('div', { style: 'display:grid;gap:12px' },
+    h('div', { class: 'refbox' }, preview,
+      h('div', { style: 'flex:1;display:grid;gap:10px' },
+        h('div', { class: 'hint' }, 'Chọn ảnh tổng thể rồi liệt kê các asset. Kết quả nằm trong thư mục “<tên ảnh>_assets” cạnh ảnh gốc, đã khử watermark.'),
+        h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' },
+          h('button', { class: 'btn ghost sm', onclick: () => load(() => api().pick_split_source()) }, ...withIcon('folder', 'Chọn ảnh…')),
+          h('button', { class: 'btn ghost sm', onclick: () => load(() => api().paste_split_source()) }, ...withIcon('clip', 'Dán từ clipboard'))),
+        info)),
+    h('div', null, h('label', { class: 'lbl' }, 'Các asset cần tách'), list),
+    h('label', { class: 'switch' }, bg, 'Tạo thêm 1 ảnh nền đã bỏ hết các asset trên'));
+  const r = await modal({ title: 'Tách Asset', node, wide: true,
+    buttons: [{ id: null, text: 'Huỷ', cls: 'ghost' }, { id: 'ok', text: 'Tách', cls: 'create' }] });
+  if (r !== 'ok') return;
+  const res = await api().split_assets(SPLIT.src ? SPLIT.src.path : '', SPLIT.text, SPLIT.bg);
+  if (!res.ok) { toast(res.error, 'error'); return openSplit(); }
+  toast(`Đang tách ${res.count} asset…`, 'ok'); poll();
 }
 
 /* ------------------------------------------------------------- settings */
@@ -1228,6 +1269,22 @@ function acctSection() {
   return { node: box, timer: setInterval(() => refresh('poll'), 3000) };
 }
 
+async function portalSection() {
+  const info = h('div', { class: 'hint' }), cb = h('input', { type: 'checkbox' });
+  const show = r => {
+    if (r.error) return toast(r.error, 'error');
+    cb.checked = r.autostart || r.running;
+    info.textContent = !r.configured ? 'Chưa có cấu hình portal.json (địa chỉ trang + khoá máy).'
+      : `${r.running ? '● Đang nhận đơn' : '○ Đang tắt'} · tài khoản dùng: ${r.lanes.join(', ')} · trang: ${r.url}`;
+  };
+  cb.onchange = async e => show(await api().portal_set(e.target.checked));
+  show(await api().portal_state());
+  return h('div', null, h('label', { class: 'lbl' }, 'Cổng web cho bạn bè'),
+    h('label', { class: 'switch' }, cb, 'Nhận đơn đặt ảnh từ trang web (chạy ngầm, tự bật khi mở máy)'), info,
+    h('div', { class: 'hint', style: 'margin-top:4px' }, 'Bạn bè vào trang, nhập mã mời để đặt ảnh. Đơn được tạo bằng các tài khoản Pro (trừ tài khoản chính); ảnh trên trang tự xoá sau 3 ngày.'),
+    h('div', { style: 'display:flex;gap:8px;margin-top:8px' }, h('button', { class: 'btn ghost sm', onclick: () => api().portal_open() }, ...withIcon('globe', 'Mở trang'))));
+}
+
 async function openSettings() {
   const st = S.settings;
   const wm = h('input', { type: 'checkbox', checked: st.watermark !== false, onchange: e => { st.watermark = e.target.checked; api().set_setting('watermark', st.watermark); } });
@@ -1240,6 +1297,7 @@ async function openSettings() {
         h('button', { class: 'btn ghost sm', onclick: async () => { const r = await api().choose_output_dir(); if (r.ok) { S.boot.output_dir = r.path; out.textContent = r.path; } } }, ...withIcon('folder', 'Đổi…')),
         h('button', { class: 'btn ghost sm', onclick: () => api().open_folder('') }, 'Mở'))),
     acct.node,
+    await portalSection(),
     h('label', { class: 'switch' }, wm, 'Tự xoá watermark Gemini khỏi ảnh đã lưu'),
     h('label', { class: 'switch' }, pace, 'Nghỉ ngẫu nhiên 25–70 giây giữa các ảnh (giống người dùng thật, đỡ bị Gemini chặn)'),
     h('div', null, h('label', { class: 'lbl' }, 'Bảo mật phiên đăng nhập'),
@@ -1260,6 +1318,7 @@ async function init() {
   $('btnNewSet').append(ic('plus')); $('btnNewSet').onclick = newSet;
   setBtn($('btnOutDir'), 'folder', 'Ảnh'); $('btnOutDir').onclick = () => api().open_folder('');
   setBtn($('btnSettings'), 'sliders', 'Cài đặt'); $('btnSettings').onclick = openSettings;
+  setBtn($('btnSplit'), 'spark', 'Tách Asset'); $('btnSplit').onclick = openSplit;
   setBtn($('btnGemini'), 'globe', 'Mở Gemini'); $('btnGemini').onclick = async () => { await api().toggle_gemini(); poll(); };
   setBtn($('btnOpenSet'), 'folder', 'Thư mục ảnh'); $('btnOpenSet').onclick = () => api().open_set_folder(S.curId);
   setBtn($('btnStop'), 'stop', 'Dừng'); $('btnStop').onclick = () => api().stop();

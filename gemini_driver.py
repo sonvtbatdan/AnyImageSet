@@ -513,16 +513,34 @@ CLICK_DOWNLOAD_JS = """
 """
 
 
-def _dl_js(template, media=MEDIA_IMAGE):
-    """Gắn bộ tìm nút tải đúng loại vào các đoạn JS tải (SCROLL/RECT/CLICK_DOWNLOAD_JS)."""
+def _dl_js(template, media=MEDIA_IMAGE, index=None):
+    """Gắn bộ tìm nút tải đúng loại vào các đoạn JS tải (SCROLL/RECT/CLICK_DOWNLOAD_JS). Các đoạn đó luôn lấy nút CUỐI,
+    nên muốn nút thứ `index` thì cắt danh sách tới đó."""
     media = _media(media)
-    return (template.replace("__DL_FIND__", _DL_FIND[media])
+    find = _DL_FIND[media] if index is None else f"{_DL_FIND[media]}.slice(0, {int(index) + 1})"
+    return (template.replace("__DL_FIND__", find)
             .replace("__IS_IMAGE__", "true" if media == MEDIA_IMAGE else "false"))
 
 
 def grab_image_js(index=0, media=MEDIA_IMAGE):
     return GRAB_IMAGE_JS % (json.dumps(_MEDIA_IMG_SEL[_media(media)]), index)
 
+
+# Câu trả lời NHIỀU ảnh (Tách Asset). Ảnh ngoài màn hình có thể chưa nạp nên cuộn tới ảnh chưa nạp đầu tiên.
+MULTI_STATE_JS = """
+(() => {
+  const resps = [...document.querySelectorAll('model-response')];
+  const imgs = [...document.querySelectorAll('model-response generated-image img')];
+  const pending = imgs.find(i => !i.naturalWidth);
+  if (pending) pending.scrollIntoView({block:'center', behavior:'instant'});
+  const stop = [...document.querySelectorAll('button[aria-label]')].some(b =>
+      /stop (response|generating)|ng\\u1eebng t\\u1ea1o|d\\u1eebng (t\\u1ea1o|c\\u00e2u tr\\u1ea3 l\\u1eddi|ph\\u1ea3n h\\u1ed3i)/i.test(b.getAttribute('aria-label') || ''));
+  const busy = stop || resps.some(r => r.querySelector('.markdown[aria-busy="true"]'));
+  const last = resps[resps.length - 1];
+  const text = last ? ((last.querySelector('message-content') || last).innerText || '').trim() : '';
+  return JSON.stringify({count: resps.length, images: imgs.length, loaded: imgs.filter(i => i.naturalWidth > 0).length, busy: busy, text: text});
+})()
+"""
 
 NEW_CHAT_JS = """
 (() => {
@@ -871,6 +889,45 @@ class GeminiDriver:
             time.sleep(1.5)
         return grab
 
+    def ask_images(self, prompt, expected, timeout=600, cancel=None):
+        """Gửi prompt trong chat MỚI rồi chờ câu trả lời nhiều ảnh vẽ xong HẾT. Xong khi trang hết bận và đứng yên 8s
+        (đủ số ảnh) hoặc 45s (thiếu: Gemini có thể đang vẽ tiếp). Trả {ok, count}."""
+        sent = self.send(prompt)
+        if not sent.get("ok"):
+            return sent
+        deadline = time.time() + timeout
+        last, since, st = None, time.time(), {}
+        while time.time() < deadline:
+            if cancel and cancel():
+                return {"ok": False, "error": "CANCELLED"}
+            time.sleep(1.5)
+            now = self._js(MULTI_STATE_JS)
+            if not now.get("count"):
+                continue
+            st = now
+            key = (st["images"], st["loaded"], st["busy"], st["text"])
+            if key != last:
+                last, since = key, time.time()
+                continue
+            if st["busy"]:
+                continue
+            quiet, n = time.time() - since, st["images"]
+            if n and ((st["loaded"] == n and quiet >= (8 if n >= expected else 45)) or quiet >= 90):
+                return {"ok": True, "count": n}
+            if not n and st["text"] and quiet >= 20:
+                return {"ok": False, "error": "NO_IMAGE_IN_RESPONSE", "text": clean_response_text(st["text"])}
+        if st.get("images"):
+            return {"ok": True, "count": st["images"]}
+        return {"ok": False, "error": "TIMEOUT_IMAGE", "text": clean_response_text(st.get("text"))[:500]}
+
+    def grab_at(self, index):
+        """Bản xem trước của ảnh thứ `index` trong cả chat (qua canvas)."""
+        js = grab_image_js(index).replace("last.querySelectorAll(", "document.querySelectorAll(")
+        grab = self._js(js, timeout=60)
+        if grab.get("error") == "CANVAS_TAINTED" and grab.get("url"):
+            return _fetch_image_as_data_url(grab["url"])
+        return grab
+
     def animate_still(self, timeout=360, cancel=None):
         """Bấm nút "Tạo ảnh động" trên ảnh tĩnh MỚI NHẤT của chat đang mở rồi chờ GIF hiện (~35s đo thật). GIF tải về bằng
         click_download(media="gif"). Lỗi trả {"ok":False,"error","text"}."""
@@ -924,19 +981,22 @@ class GeminiDriver:
                 res = {"ok": False, "error": "REAL_CLICK_FAILED"}
         return res
 
+    # (regex, phạm vi, chuột thật?). 2026-12-14 giao diện Gemini mới: bấm "+" bằng chuột THẬT thì sau khi chọn "Tạo hình ảnh"
+    # hàng "Tỷ lệ khung hình | Định dạng" không hiện -> 2 bước đầu bấm bằng JS, 2 bước sau bằng chuột thật (đã dò cả 3 cách).
+    # Neo ^…$ ở bước "+": nút "Tải tệp lên" có data-test-id "...uploader-button" từng khớp "Upload" và bị bấm nhầm.
     GIF_TOOL_STEPS = (
-        ("Nội dung tải lên và công cụ|Add files|Upload|Tools", "composer"),
-        ("Tạo hình ảnh|Create image", "overlay"),
-        ("^(Định dạng|Format)", "composer"),
-        ("^GIF$", "overlay"),
+        ("^(Nội dung tải lên và công cụ|Upload files and tools|Add files|Tools|plus)$", "composer", False),
+        ("Tạo hình ảnh|Create image", "overlay", False),
+        ("^(Định dạng|Format)", "composer", True),
+        ("^GIF$", "overlay", True),
     )
 
     def select_gif_tool(self):
         """Bấm "+" -> "Tạo hình ảnh" -> "Định dạng" -> "GIF" (mỗi bước thử lại vài lần vì menu hiện chậm), rồi kiểm nút "Định dạng, GIF" đã hiện. Gọi SAU khi dán ảnh."""
-        for pat, scope in self.GIF_TOOL_STEPS:
+        for pat, scope, real in self.GIF_TOOL_STEPS:
             res = {}
             for _ in range(6):
-                res = self.ui_click(pat, scope, real=True)
+                res = self.ui_click(pat, scope, real=real)
                 if res.get("ok"):
                     break
                 time.sleep(1.0)
@@ -1031,7 +1091,7 @@ class GeminiDriver:
         except Exception:  # noqa: BLE001
             return 0
 
-    def click_download(self, timeout=25, media=MEDIA_IMAGE):
+    def click_download(self, timeout=25, media=MEDIA_IMAGE, index=None):
         """Bấm nút 'Tải hình ảnh có kích thước đầy đủ xuống' của Gemini.
 
         PHẢI CHỜ NÚT HIỆN RA TRƯỚC. _wait() trả về ngay khi <generated-image> đã
@@ -1042,7 +1102,7 @@ class GeminiDriver:
         """
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if self.download_button_count(media) > 0:
+            if self.download_button_count(media) > (index or 0):
                 break
             time.sleep(0.8)
         else:
@@ -1053,14 +1113,14 @@ class GeminiDriver:
         # Nút tải GIF bị ẩn tới khi rê chuột vào GIF: gem-icon-button opacity 0 VÀ button pointer-events:none — đo thật
         # trên trang: lúc đó elementFromPoint tại tâm nút trả về div.action-buttons, bấm chuột sẽ trượt. Rê chuột (CDP
         # mouseMoved) tới đúng chỗ nút trước -> pointer-events:auto, rồi mới bấm. Làm luôn cho ảnh tĩnh, vô hại.
-        self._js(_dl_js(SCROLL_DOWNLOAD_JS, media), timeout=20)
+        self._js(_dl_js(SCROLL_DOWNLOAD_JS, media, index), timeout=20)
         time.sleep(0.8)          # để cuộn dừng hẳn rồi mới đọc toạ độ
-        rect = self._js(_dl_js(DOWNLOAD_RECT_JS, media), timeout=20)
+        rect = self._js(_dl_js(DOWNLOAD_RECT_JS, media, index), timeout=20)
         if rect.get("ok") and self.real_hover(rect["x"], rect["y"]):
             time.sleep(0.5)      # chờ hiệu ứng hiện nút
         if rect.get("ok") and self.real_click(rect["x"], rect["y"]):
             return {"ok": True, "how": "real_click",
                     "x": round(rect["x"]), "y": round(rect["y"])}
-        result = self._js(_dl_js(CLICK_DOWNLOAD_JS, media))
+        result = self._js(_dl_js(CLICK_DOWNLOAD_JS, media, index))
         result["how"] = "synthetic"
         return result

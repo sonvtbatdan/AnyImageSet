@@ -1,0 +1,24 @@
+name = "anyimageset-web"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/api/*", "/f/*"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "anyimageset-web"
+database_id = "89fb07cb-9596-41ac-9c4e-6a4f899d8e77"
+
+# Kho tệp: KV (miễn phí 1 GB, tự xoá theo TTL 3 ngày). Bật R2 trên dashboard rồi thêm [[r2_buckets]] binding = "BUCKET" để dùng 10 GB.
+[[kv_namespaces]]
+binding = "FILES"
+id = "50fc900b800042eb956a6b1939d8a440"
+
+[triggers]
+crons = ["17 */6 * * *"]
+
+# Bí mật (wrangler secret put): INVITE_CODES, ADMIN_CODE, SESSION_SECRET, AGENT_TOKEN

@@ -25,6 +25,7 @@ from pathlib import Path
 from PIL import Image
 
 import core_gemini as core
+import splitter
 from core_gemini import DOWNLOADS, get_output_dir, safe_name
 from gemini_driver import MEDIA_GIF, MEDIA_IMAGE, run_js
 
@@ -54,9 +55,21 @@ STYLE_REF_NOTE = ("Attached image = STYLE REFERENCE: copy its art style exactly 
 # Gemini thỉnh thoảng từ chối vẽ vì "interests of third-party content providers".
 # Việc này KHÔNG ổn định: cùng một prompt lúc chặn lúc không.
 REFUSAL_HINTS = (
-    "can't generate", "cannot generate", "unable to create", "third-party",
+    "can't generate", "cannot generate", "unable to create",
     "không thể tạo", "chính sách", "policy", "guidelines",
 )
+# Phiên Gemini hỏng (không liên quan prompt): gửi lại ngay thì 72% lại lỗi -> phải nghỉ + nạp lại trang.
+BROKEN_HINTS = (
+    "encountered an error", "encountering an error", "having a hard time fulfilling", "something went wrong",
+    "đã xảy ra lỗi", "gặp lỗi", "gặp sự cố",
+)
+# Gemini quên mình vẽ được (trả lời như chatbot chữ): cũng nạp lại rồi gửi nguyên prompt.
+TEXT_ONLY_HINTS = (
+    "language model", "text interface", "text-based", "unable to generate images", "cannot directly generate",
+    "cannot generate raw", "mô hình ngôn ngữ", "dựa trên văn bản", "have access to that content",
+)
+BROKEN_WAITS = (0, 60, 120, 300, 300)   # giây nghỉ theo số lần lỗi LIÊN TIẾP; lỗi quá số này -> tạm dừng tài khoản
+MAX_REFUSALS = 2                        # một prompt bị chặn chừng này lần thì không gửi nữa
 # Hết hạn mức trong ngày: thử lại bao nhiêu lần cũng vô ích, phải dừng cả loạt.
 QUOTA_HINTS = (
     "limit resets", "check your usage", "usage limit", "reached your limit",
@@ -67,7 +80,14 @@ QUOTA_HINTS = (
 
 def looks_like_refusal(text):
     low = (text or "").lower()
-    return any(h in low for h in REFUSAL_HINTS)
+    if "third-party" in low or "bên thứ ba" in low:
+        return True
+    return any(h in low for h in REFUSAL_HINTS) and not looks_broken(low)
+
+
+def looks_broken(text):
+    low = (text or "").lower()
+    return any(h in low for h in BROKEN_HINTS + TEXT_ONLY_HINTS)
 
 
 def looks_like_quota(text):
@@ -181,6 +201,9 @@ class Engine:
         self.provided_stills = {}          # {tên object: đường dẫn ảnh tĩnh CÓ SẴN} (batch spec.stills, format gif): bỏ bước vẽ, đi thẳng sang tạo GIF
         self.motion_hints = {}             # {tên object: mô tả chuyển động viết sẵn} (batch spec.motions); thiếu thì Gemini tự mô tả từ ảnh
         self._last_image_call = 0.0
+        self._broken_streak = 0
+        self._refused = {}                 # {prompt: số lần bị chặn}
+        self.pause_reason = None           # lý do tạm dừng khác hết hạn mức
         self._lock = threading.Lock()
         self._bg_full_lock = threading.Lock()
         self._current_key = None           # (set_id, obj_id) đang chạy
@@ -200,10 +223,10 @@ class Engine:
     def set_progress(self, text):
         self.progress = str(text)
 
-    def emit(self, kind, title, body=""):
-        """Sự kiện một lần cho giao diện: 'toast' | 'warn' | 'error' | 'quota'."""
+    def emit(self, kind, title, body="", **extra):
+        """Sự kiện một lần cho giao diện: 'toast' | 'warn' | 'error' | 'quota' | 'split_done'."""
         with self._lock:
-            self.events.append({"kind": kind, "title": title, "body": body})
+            self.events.append({"kind": kind, "title": title, "body": body, **extra})
 
     def snapshot(self):
         with self._lock:
@@ -313,6 +336,23 @@ class Engine:
         self.set_status(f"Đã xếp hàng {len(objs)} object.")
         return ""
 
+    def enqueue_split(self, source, assets, background=True):
+        job = splitter.SplitJob(source, assets, background)
+        self.cancel_flag.clear()
+        with self._lock:
+            self.job_queue.put(job)
+            self._queued_keys.append((job.set_id, job.obj_id))
+        self.set_status(f"Đã xếp hàng: {job.label()}")
+
+    def _requeue_if_quota(self, job, text) -> bool:
+        if not looks_like_quota(text):
+            return False
+        with self._lock:
+            self.job_queue.put(job)
+            self._queued_keys.insert(0, (job.set_id, job.obj_id))
+        self._on_quota_exhausted(text)
+        return True
+
     def _load_ref(self, s):
         ref_path = self.store.resolve_style_ref(s) if hasattr(self.store, "resolve_style_ref") else s.get("style_ref")
         if not (s.get("use_ref") and ref_path):
@@ -372,6 +412,7 @@ class Engine:
         self.set_status("Đã yêu cầu dừng sau khi xong ảnh hiện tại.")
 
     def resume(self):
+        self._broken_streak, self.pause_reason = 0, None
         self.resume_event.set()
         self.cancel_flag.clear()
         self.set_status(f"Chạy tiếp — còn {self.job_queue.qsize()} mục trong hàng đợi.")
@@ -387,6 +428,32 @@ class Engine:
                   "Lưu ý: đăng xuất để dùng ẩn danh KHÔNG chạy được — Gemini chưa đăng "
                   "nhập không tạo được ảnh.")
         self.set_status(f"Hết hạn mức tạo ảnh — tạm dừng, còn {remaining} mục.")
+
+    def _recover(self, job) -> bool:
+        """Gemini đang lỗi: nghỉ rồi nạp lại trang. False = lỗi liên tục, đã trả việc về hàng đợi và tạm dừng."""
+        self._broken_streak += 1
+        if self._broken_streak > len(BROKEN_WAITS):
+            self.pause_reason = (f"Gemini lỗi {self._broken_streak} lần liên tiếp (lỗi phía Gemini, không phải do prompt). "
+                                 "Đã dừng tài khoản này, thử lại sau ít nhất 30 phút.")
+            with self._lock:
+                self.job_queue.put(job)
+                self._queued_keys.insert(0, (job.set_id, job.obj_id))
+            self.resume_event.clear()
+            self.emit("quota", "Gemini đang lỗi liên tục", self.pause_reason)
+            self.set_status(self.pause_reason)
+            return False
+        deadline = time.monotonic() + BROKEN_WAITS[self._broken_streak - 1]
+        while time.monotonic() < deadline and not self.cancel_flag.is_set():
+            self.set_progress(f"Gemini đang lỗi, nghỉ {int(deadline - time.monotonic()) + 1}s…")
+            time.sleep(0.5)
+        try:
+            self.set_progress("Nạp lại Gemini…")
+            self.driver.reload_page()
+            time.sleep(3)
+            self.driver.wait_ready(timeout=40)
+        except Exception as exc:  # noqa: BLE001
+            self.set_status(f"Không nạp lại được Gemini: {exc}")
+        return True
 
     def _worker_loop(self):
         while True:
@@ -509,10 +576,11 @@ class Engine:
 
     def _make_safe_prompt(self, base: str):
         """Nhờ Gemini viết lại prompt bỏ danh từ riêng nhưng giữ chi tiết hình ảnh."""
-        ask = ("Rewrite the following image prompt so that it contains NO proper nouns: "
-               "no character names, no book, game or franchise titles, no place names. "
-               "Keep every visual detail exactly as it is. Output only the rewritten "
-               "prompt, nothing else.\n\n" + base)
+        ask = ("Rewrite the following image prompt as a clearly ORIGINAL design. Remove all proper nouns "
+               "(characters, films, books, games, brands, artists, places). If the subject resembles a well-known "
+               "character or franchise, change the traits that identify it (colour scheme, silhouette, signature "
+               "props). Keep the purpose, composition, background and format requirements. Output only the "
+               "rewritten prompt, nothing else.\n\n" + base)
         self.set_progress("Bị từ chối, viết lại prompt bỏ tên riêng…")
         res = self._ask_text(ask, timeout=150, cancel=self.cancel_flag.is_set)
         if not res.get("ok"):
@@ -525,7 +593,13 @@ class Engine:
     def _run_job(self, job: Job):
         if self.cancel_flag.is_set():
             return
+        if isinstance(job, splitter.SplitJob):
+            return splitter.run(self, job)
         label = job.label()
+        if self._refused.get(job.prompt, 0) >= MAX_REFUSALS:
+            self._report_error(f"{label}: prompt đã bị chặn {MAX_REFUSALS} lần (giống tác phẩm có bản quyền), "
+                               "không gửi nữa. Hãy sửa mô tả.", "REFUSED")
+            return
         given = self.provided_stills.get(job.name) if job.media == MEDIA_GIF else None
         if given and Path(given).is_file():
             out_dir = self._out_dir(job)
@@ -561,17 +635,28 @@ class Engine:
                 self._on_quota_exhausted(res.get("text", ""))
                 return
             if looks_like_refusal(res.get("text")):
+                self._broken_streak = 0
+                self._refused[job.prompt] = self._refused.get(job.prompt, 0) + 1
                 safe = self._make_safe_prompt(job.prompt)
                 if safe:
                     image_prompt = build_image_prompt(job.set_snapshot, safe, has_ref, job.subjects)
+            elif looks_broken(res.get("text")):
+                if not self._recover(job):
+                    return
             else:
                 self.set_progress(f"Không ra ảnh, thử lại: {label}")
             res = self._ask_image(image_prompt, label=label, timeout=timeout, media=MEDIA_IMAGE,
                                   cancel=self.cancel_flag.is_set, ref_image=job.ref_image, extra_images=extra)
             if not res.get("ok") and res.get("error") == "NO_IMAGE_IN_RESPONSE":
                 self._log_refusal(job, image_prompt, res.get("text"))
+                if looks_like_refusal(res.get("text")):
+                    self._refused[job.prompt] = self._refused.get(job.prompt, 0) + 1
+                elif looks_broken(res.get("text")):
+                    self._broken_streak += 1
 
-        if not res.get("ok"):
+        if res.get("ok"):
+            self._broken_streak = 0
+        else:
             detail = (res.get("text") or "").strip()
             msg = f"{label}: tạo ảnh lỗi ({res.get('error')})"
             if detail:

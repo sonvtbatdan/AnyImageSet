@@ -11,11 +11,31 @@ của bạn, **không cần API key, không billing**. Chỉ dành cho Windows.
   **ảnh style mẫu** đính kèm vào mọi lần tạo. Chuột phải một ảnh đã tạo → "Dùng làm ảnh style mẫu của set"
   để khoá cả bộ theo ảnh ưng ý nhất.
 - Tự xoá watermark Gemini, tự tạo lại ảnh bị từ chối/lỗi, dừng đúng lúc khi hết hạn mức.
+- **Tách Asset** (nút ở cột trái): chọn/dán ảnh tổng thể, liệt kê asset (mỗi dòng một cái) → Gemini trả mỗi asset một ảnh nền trong suốt,
+  kèm (tuỳ chọn) ảnh nền đã bỏ các asset. Tất cả được tải về, khử watermark, lưu vào `<tên ảnh>_assets/` cạnh ảnh gốc cùng bản sao ảnh gốc.
+  Dùng tài khoản chính (`splitter.py`).
 - **GIF động**: tab Phong cách → **Loại đầu ra → GIF động (~3s)**. Luồng: vẽ ảnh tĩnh (theo tỉ lệ/ref/style) → khử watermark → Gemini nhìn ảnh viết
   mô tả chuyển động (hoặc dùng `motions` trong spec) → ảnh sạch được đưa ngược lên chat mới, app tự bấm **"+" → Tạo hình ảnh → Định dạng → GIF**
   và gửi prompt bắt đầu bằng "Create a GIF." → tải GIF (~640×360, ~1,5 phút) cạnh ảnh tĩnh, khử watermark GIF (`tools/GeminiWatermarkToolGif.exe`).
   Thử lại tới 3 lần khi Gemini trả chữ "không tạo được GIF". Cần gói Google AI ở nước Google đã mở tính năng.
   Batch: `"format": "gif"` (+ `"motions": {tên: mô tả}` tuỳ chọn); chạy ẩn: `main.py --batch spec.json --background`.
+
+## Cổng web cho bạn bè (AnyImageSet Web)
+
+Trang web trên Cloudflare (thư mục `portal/`, hợp đồng API ở `portal/API.md`): bạn bè nhập **mã mời** + tên, đặt ảnh theo 6 loại:
+`draft` (nháp, tài khoản thường), `scene` (nền/phong cảnh, VIP), `asset` (VIP + nền trong suốt, tự khử watermark, tách nền, cắt gọn viền),
+nền tím FF00FF (kèm bản đã cắt nền), GIF động, tách sprite. Kết quả xếp theo đúng thứ tự dòng prompt (tên tệp `NN Tên.png`), tải từng ảnh hoặc cả gói zip.
+Nút **Tải Hook.MD** cho ra tệp hướng dẫn riêng của từng người (kèm khoá API) để Claude trên máy họ tự đặt ảnh + tải về (kèm sẵn `aiset.py`).
+Mẫu tệp: `portal/public/hook.template.md` (sửa rồi `wrangler deploy`).
+Ảnh và đơn **tự xoá sau 3 ngày**.
+
+- Máy này nhận đơn bằng `main.py --portal-agent` (chạy ngầm, chỉ gọi ra ngoài, không mở cổng): bật ở **Cài đặt → Cổng web cho bạn bè**
+  (bật = chạy ngay + tự chạy khi mở máy). Tài khoản theo loại ảnh (`portal_agent.lanes_for`): nháp = hạng free, nền/magenta = plus+pro, asset/gif/split = pro; **trừ tài khoản chính**; log ở `.portal/agent.log`.
+- Cấu hình `portal.json` (địa chỉ trang, khoá máy, mã admin; KHÔNG commit). Bản sao ở `D:\GitHub Projects\_local\anyimageset_web.json`.
+- Mã mời/khoá nằm trong bí mật của Worker: đổi mã mời bằng `cd portal && npx wrangler secret put INVITE_CODES` (nhiều mã cách nhau dấu phẩy).
+  Đăng nhập bằng mã admin thì thấy đơn của mọi người.
+- Kho tệp hiện là Workers KV (miễn phí 1 GB). Bật R2 trên Cloudflare rồi thêm `[[r2_buckets]] binding = "BUCKET"` vào `portal/wrangler.toml` để có 10 GB.
+- Cập nhật trang/máy chủ: `cd portal && npx wrangler deploy`. Test không cần Gemini: đặt biến `PORTAL_BATCH_CMD` trỏ tới `tests/fake_portal_batch.py`.
 
 ## Cài đặt nhanh (khuyên dùng)
 

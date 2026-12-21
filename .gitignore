@@ -26,3 +26,7 @@ profiles/
 .multi/
 install_deps.log
 *.log
+
+# Cổng web: khoá máy tạo ảnh + mã admin
+portal.json
+.portal/

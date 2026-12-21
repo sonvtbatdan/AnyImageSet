@@ -37,6 +37,8 @@ spec.json:
     prefer_flash      (chế độ hỏi chữ) true = trước MỖI câu hỏi chọn mô hình Flash (không có Flash thì Flash Lite) ở nút chọn mô hình của Gemini; không
                       chọn được thì hỏi bằng mô hình mặc định. Mô hình đã chọn nằm ở status.model {ok, chosen, why, current, options}.
     probe             "models" = CHỈ đọc danh sách mô hình (mở menu rồi đóng), không hỏi/tạo gì; kết quả ở status.probe. Dùng để chẩn đoán giao diện Gemini.
+    split             CHẾ ĐỘ TÁCH ASSET (thay cho `objects`): {"source": ảnh tổng, "assets": [tên], "background": bool}; kết quả ở `<ảnh>_assets/`,
+                      status.files = {tên tệp: đường dẫn}. Dùng một tài khoản (chạy kèm --profile).
     asks              CHẾ ĐỘ HỎI CHỮ (thay cho `objects`, không tạo ảnh): [{"name","prompt","images"?}] — mỗi câu hỏi mở một chat mới trên Gemini, lấy câu trả lời
                       CHỮ, ghi vào `<answers_dir>/<name>.txt` (mặc định: cạnh status_path, thư mục `<tên status>_answers`). Không cần `set_name`.
                       `images` (tuỳ chọn) = [đường dẫn ảnh] ĐÍNH KÈM câu hỏi (dán vào ô soạn thảo trước khi gửi) để Gemini nhìn ảnh rồi trả lời;
@@ -104,11 +106,13 @@ class BatchRunner:
         """Ghi lại thông báo lỗi/cảnh báo của Engine (giao diện vẫn nhận bình thường)."""
         orig = self.engine.emit
 
-        def emit(kind, title, body=""):
+        def emit(kind, title, body="", **extra):
             if kind in ("error", "warn", "quota"):
                 self.errors.append(f"{title}: {str(body)[:200]}")
                 del self.errors[:-8]
-            orig(kind, title, body)
+            if kind == "split_done":
+                self.split_folder = extra.get("path")
+            orig(kind, title, body, **extra)
         self.engine.emit = emit
 
     def _set(self):
@@ -370,7 +374,8 @@ class BatchRunner:
             if outcome != "ok":
                 q.release(t)
                 if outcome == "quota":
-                    return self.finish("quota", f"Gemini báo hết hạn mức tạo ảnh (đã tạo {made}) — phiếu '{t['name']}' đã trả lại cho luồng khác.", 3)
+                    why = getattr(self.engine, "pause_reason", None) or "Gemini báo hết hạn mức tạo ảnh"
+                    return self.finish("quota", f"{why} (đã tạo {made}) — phiếu '{t['name']}' đã trả lại cho luồng khác.", 3)
                 return self.finish("error", "Bị dừng giữa chừng.", 1)
             f = self._new_file(self._by_name().get(t["name"]), t0)
             if f:
@@ -430,6 +435,38 @@ class BatchRunner:
             return self.finish("done", f"Đã có đủ {len(self.answers)}/{len(self.asks)} câu trả lời.", 0)
         return self.finish("partial", f"Còn thiếu {len(failed)} câu trả lời: " + ", ".join(failed[:8]), 2)
 
+    def run_split(self):
+        """Chế độ TÁCH ASSET: spec.split = {"source": ảnh tổng, "assets": [tên...], "background": bool}. Kết quả ở thư mục
+        `<ảnh>_assets` cạnh ảnh gốc; status.files = {tên tệp: đường dẫn}, status.folder. Thiếu ảnh -> partial (mã 2)."""
+        sp = self.spec["split"]
+        assets = [str(a).strip() for a in sp.get("assets", []) if str(a).strip()]
+        expected = len(assets) + bool(sp.get("background"))
+        self.names = assets
+        self.split_folder = None
+        self.engine.enqueue_split(sp["source"], assets, bool(sp.get("background")))
+        idle = 0
+        while idle < IDLE_CONFIRM:
+            self.sleep(POLL_S)
+            if not self.engine.resume_event.is_set():
+                return self.finish("quota", "Gemini báo hết hạn mức.", 3)
+            e = self.engine
+            busy = (not e.job_queue.empty()) or e.busy or e._current_key is not None
+            idle = 0 if busy else idle + 1
+            if busy:
+                self.write("running", f"Đang tách asset ({e.status})")
+        folder = Path(self.split_folder) if self.split_folder else None
+        src = Path(sp["source"]).name
+        files = {f.name: str(f) for f in sorted(folder.iterdir())
+                 if f.is_file() and f.name != src and not f.name.startswith("_")} if folder and folder.exists() else {}
+        self.answers = files
+        self.asks = [{"name": n} for n in files]          # để write() báo files theo self.answers
+        self.names = list(files) + [f"thiếu {i}" for i in range(max(0, expected - len(files)))]
+        if not files:
+            return self.finish("error", "Gemini không trả ảnh asset nào." + (f" {self.errors[-1]}" if self.errors else ""), 1)
+        if len(files) < expected:
+            return self.finish("partial", f"Tách được {len(files)}/{expected} ảnh.", 2)
+        return self.finish("done", f"Tách xong {len(files)} ảnh.", 0)
+
     def run(self):
         try:
             self.write("starting", "Đang khởi động Gemini…")
@@ -450,14 +487,20 @@ class BatchRunner:
                 return self.finish("done" if info.get("ok") else "error", self.message, 0 if info.get("ok") else 1)
             if self.asks:
                 return self.run_asks()
+            if self.spec.get("split"):
+                return self.run_split()
             if self.spec.get("probe") == "ui":                    # chẩn đoán: chat mới, lần lượt bấm spec.steps [[regex, scope], …], dump giao diện sau mỗi bước (không gửi gì)
                 d = self.engine.driver
                 d.new_chat()
+                if self.spec.get("images"):                       # đính ảnh trước khi dò (giống luồng GIF thật)
+                    from PIL import Image
+                    self.engine._paste_ref_images([Image.open(x).convert("RGB") for x in self.spec["images"]])
+                    self.sleep(3)
                 log = [{"step": "start", **d.ui_dump()}]
                 self.probe_info = log
                 for st in self.spec.get("steps", []):
-                    pat, scope = (st if isinstance(st, list) else [st, "any"])
-                    res = d.ui_click(pat, scope)
+                    pat, scope, real = ((st + [self.spec.get("real")])[:3] if isinstance(st, list) else [st, "any", self.spec.get("real")])
+                    res = d.ui_click(pat, scope, real=bool(real))
                     self.sleep(1.5)
                     log.append({"step": pat, "click": res, **d.ui_dump()})
                 self.write("done", "Xong dò giao diện.", probe=log)
@@ -544,7 +587,7 @@ class BatchRunner:
                 self.write("running", f"Vòng {self.round}: tạo {len(ids)} ảnh…")
                 outcome = self.run_round(ids)
                 if outcome == "quota":
-                    return self.finish("quota", "Gemini báo hết hạn mức tạo ảnh. Chạy lại khi hạn mức đặt lại "
+                    return self.finish("quota", getattr(self.engine, "pause_reason", None) or "Gemini báo hết hạn mức tạo ảnh. Chạy lại khi hạn mức đặt lại "
                                                 "(hoặc đổi tài khoản Google) — ảnh đã có được giữ.", 3)
                 names = [n for n in self.names if n not in self._snapshot()[0]]   # vòng sau chỉ phần thiếu
                 if not names:
@@ -576,7 +619,7 @@ def round_zero(round_no):
 
 def load_spec(path):
     spec = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    for key in (("status_path",) if spec.get("probe") in ("models", "select", "gifclick", "ui") else ("status_path", "asks") if spec.get("asks") else ("set_name", "status_path", "objects")):
+    for key in (("status_path",) if spec.get("probe") in ("models", "select", "gifclick", "ui") else ("status_path", "asks") if spec.get("asks") else ("status_path", "split") if spec.get("split") else ("set_name", "status_path", "objects")):
         if not spec.get(key):
             raise ValueError(f"spec thiếu '{key}'")
     return spec
