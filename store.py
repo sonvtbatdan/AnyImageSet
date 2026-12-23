@@ -205,16 +205,18 @@ class Store:
             name = name.strip()
             s = {"id": _new_id(), "name": name, "style": "", "style_ref": "",
                  "use_ref": True, "ratio": "1:1", "prefix": "", "suffix": "",
-                 "format": "image", "raw": False, "need": "free", "transparent": False, "objects": []}
+                 "format": "image", "video_model": "veo", "raw": False, "need": "free", "transparent": False, "objects": []}
             self.sets.append(s)
             self._set_index[s["id"]] = s
             self.save()
             return s
 
     def update_set(self, set_id, **fields) -> bool:
-        allowed = {"name", "style", "use_ref", "ratio", "prefix", "suffix", "format", "raw", "need", "transparent"}
-        if "format" in fields and fields["format"] not in ("image", "gif"):
+        allowed = {"name", "style", "use_ref", "ratio", "prefix", "suffix", "format", "video_model", "raw", "need", "transparent"}
+        if "format" in fields and fields["format"] not in ("image", "gif", "video"):
             fields = {k: v for k, v in fields.items() if k != "format"}
+        if "video_model" in fields and fields["video_model"] not in ("veo", "omni"):
+            fields = {k: v for k, v in fields.items() if k != "video_model"}
         with self.lock:
             s = self.get_set(set_id)
             if not s:

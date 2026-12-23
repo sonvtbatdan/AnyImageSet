@@ -21,6 +21,7 @@ tools/*.exe
 # Tài khoản Gemini (nhiều luồng): sổ tài khoản, trạng thái đăng nhập, hồ sơ phụ (phiên đăng nhập + dữ liệu)
 accounts.json
 login.json
+flow_credit.json
 profiles/
 .webview_data_*/
 .multi/

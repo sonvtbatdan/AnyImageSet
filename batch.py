@@ -119,10 +119,13 @@ class BatchRunner:
         return self.store.get_set(self.set_id) if self.set_id else None
 
     def _file_of(self, obj):
-        """Ảnh MỚI NHẤT còn tồn tại trên đĩa của object (hoặc None)."""
+        """File MỚI NHẤT còn tồn tại trên đĩa của object (hoặc None)."""
         files = [Path(f) for f in obj.get("files", []) if Path(f).exists()]
-        if self.spec.get("format") == "gif":                 # GIF: ảnh tĩnh trung gian không tính là xong
+        fmt = self.spec.get("format")
+        if fmt == "gif":                                     # GIF: ảnh tĩnh trung gian không tính là xong
             files = [f for f in files if f.suffix.lower() == ".gif"]
+        elif fmt == "video":                                 # Video Veo/Flow: chỉ tính file .mp4
+            files = [f for f in files if f.suffix.lower() == ".mp4"]
         return max(files, key=lambda p: p.stat().st_mtime) if files else None
 
     def _by_name(self):
@@ -265,7 +268,9 @@ class BatchRunner:
         self.set_id = s["id"]
         self.store.update_set(self.set_id, style=spec.get("style", ""), ratio=spec.get("ratio", "16:9"),
                               prefix=spec.get("prefix", ""), suffix=spec.get("suffix", ""),
-                              format=spec.get("format") or "image", raw=bool(spec.get("raw")),
+                              format=spec.get("format") or "image",
+                              video_model=spec.get("video_model") or "veo",
+                              raw=bool(spec.get("raw")),
                               transparent=bool(spec.get("transparent")),
                               use_ref=bool(spec.get("style_ref")))
         if spec.get("style_ref"):
@@ -332,11 +337,12 @@ class BatchRunner:
                 return "ok"
 
     def _new_file(self, obj, since):
-        """Ảnh của object được tạo từ `since` (giây) trở đi (mới nhất), hoặc None."""
-        is_gif = self.spec.get("format") == "gif"
+        """File của object được tạo từ `since` (giây) trở đi (mới nhất), hoặc None."""
+        fmt = self.spec.get("format")
+        want_ext = ".gif" if fmt == "gif" else (".mp4" if fmt == "video" else None)
         files = [Path(f) for f in (obj or {}).get("files", [])
                  if Path(f).exists() and Path(f).stat().st_mtime >= since - 0.05
-                 and (not is_gif or Path(f).suffix.lower() == ".gif")]
+                 and (want_ext is None or Path(f).suffix.lower() == want_ext)]
         return max(files, key=lambda p: p.stat().st_mtime) if files else None
 
     def run_pull(self):

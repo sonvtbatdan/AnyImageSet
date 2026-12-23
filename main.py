@@ -52,7 +52,7 @@ from PIL import Image, ImageGrab  # noqa: E402
 import core_gemini as core  # noqa: E402
 import splitter  # noqa: E402
 from core_gemini import DOWNLOADS, get_output_dir, safe_name  # noqa: E402
-from engine import Engine, MAIN_WINDOW_TITLE, build_image_prompt  # noqa: E402
+from engine import Engine, MAIN_WINDOW_TITLE, build_image_prompt, build_video_prompt  # noqa: E402
 from gemini_driver import GeminiDriver, GEMINI_URL  # noqa: E402
 from store import RATIOS, Store, parse_prompt_text  # noqa: E402
 
@@ -63,7 +63,20 @@ APP_VERSION = "2.0"
 CONTACT_EMAIL = "sonvt.tzone@gmail.com"
 AUTO_ROUNDS = 3                    # tạo nhiều tài khoản: tự chạy tiếp phần còn thiếu tối đa chừng này vòng
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+VIDEO_EXTS = (".mp4", ".webm", ".mov")
 GIF_INLINE_MAX = 8 * 1024 * 1024     # GIF nhỏ hơn mức này được gửi nguyên file lên giao diện để xem có chuyển động
+VIDEO_INLINE_MAX = 32 * 1024 * 1024  # MP4 nhỏ hơn mức này phát trực tiếp trong lightbox
+_VIDEO_FALLBACK_SVG = (
+    "data:image/svg+xml;base64,"
+    + base64.b64encode(
+        b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180">'
+        b'<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
+        b'<stop offset="0%" stop-color="#0c1b33"/><stop offset="100%" stop-color="#1e1b4b"/></linearGradient></defs>'
+        b'<rect width="320" height="180" fill="url(#g)"/>'
+        b'<circle cx="160" cy="90" r="30" fill="rgba(56,189,248,0.22)" stroke="#7dd3fc" stroke-width="2"/>'
+        b'<polygon points="150,75 178,90 150,105" fill="#e0f2fe"/></svg>'
+    ).decode("ascii")
+)
 
 STARTUP_WARNINGS = []
 # `--background` (đi kèm --batch): chạy nền — giao diện ImageSet ẩn hẳn, cửa sổ Gemini trong suốt + không hiện trên thanh tác vụ.
@@ -91,6 +104,7 @@ class Api:
         self._main = main_window_ref      # list 1 phần tử, điền sau khi tạo cửa sổ
         self._engine = None
         self._multi_run = None             # MultiRunner đang chạy (tạo ảnh nhiều tài khoản từ giao diện) hoặc None — tên có gạch dưới: pywebview không đi sâu
+        self._checking_credits = False
         self._thumb_cache = collections.OrderedDict()
         self._thumb_lock = threading.Lock()
 
@@ -255,6 +269,23 @@ class Api:
             if hit:
                 self._thumb_cache.move_to_end(key)
                 return hit
+        if p.suffix.lower() in VIDEO_EXTS:
+            url = _VIDEO_FALLBACK_SVG
+            try:
+                proc = subprocess.run(
+                    ["ffmpeg", "-y", "-ss", "0.2", "-i", str(p), "-frames:v", "1",
+                     "-vf", f"scale='min({max_edge},iw)':-2", "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
+                    capture_output=True, timeout=8, creationflags=core.NO_WINDOW,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    url = "data:image/jpeg;base64," + base64.b64encode(proc.stdout).decode("ascii")
+            except (OSError, subprocess.SubprocessError):
+                pass
+            with self._thumb_lock:
+                self._thumb_cache[key] = url
+                if len(self._thumb_cache) > 400:
+                    self._thumb_cache.popitem(last=False)
+            return url
         if p.suffix.lower() == ".gif":
             try:
                 if p.stat().st_size <= GIF_INLINE_MAX:   # gửi nguyên GIF: thumbnail/lightbox chạy được chuyển động
@@ -293,12 +324,27 @@ class Api:
                 self._thumb_cache.popitem(last=False)
         return url
 
+    def video_data(self, path):
+        """Data URL cho video .mp4 (nếu <= VIDEO_INLINE_MAX) để phát trực tiếp trong lightbox."""
+        try:
+            p = Path(path)
+            if p.suffix.lower() not in VIDEO_EXTS or not p.is_file():
+                return ""
+            if p.stat().st_size > VIDEO_INLINE_MAX:
+                return ""
+            mime = "video/webm" if p.suffix.lower() == ".webm" else "video/mp4"
+            return f"data:{mime};base64," + base64.b64encode(p.read_bytes()).decode("ascii")
+        except OSError:
+            return ""
+
     def image_info(self, path):
         try:
             p = Path(path)
+            if p.suffix.lower() in VIDEO_EXTS:
+                return {"kind": "video", "w": 0, "h": 0, "kb": p.stat().st_size // 1024, "name": p.name}
             with Image.open(p) as im:
                 w, h = im.size
-            return {"w": w, "h": h, "kb": p.stat().st_size // 1024, "name": p.name}
+            return {"kind": "image", "w": w, "h": h, "kb": p.stat().st_size // 1024, "name": p.name}
         except (OSError, ValueError):
             return {}
 
@@ -334,8 +380,8 @@ class Api:
             os.startfile(folder)
 
     def copy_image(self, path):
-        if Path(path).suffix.lower() == ".gif":
-            # Clipboard dạng ảnh (bitmap) chỉ giữ khung đầu: copy GIF dưới dạng FILE để dán vào chat/Explorer vẫn động.
+        if Path(path).suffix.lower() in (".gif", *VIDEO_EXTS):
+            # Clipboard dạng ảnh (bitmap) chỉ giữ khung đầu: copy GIF/MP4 dưới dạng FILE để dán vào chat/Explorer vẫn giữ nguyên file.
             try:
                 proc = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
                                        "Set-Clipboard -LiteralPath $env:ISET_COPY_PATH"],
@@ -404,6 +450,8 @@ class Api:
         o = self._store.get_object(set_id, obj_id)
         if not s or not o:
             return ""
+        if s.get("format") == "video":
+            return build_video_prompt(s, o["prompt"])
         return build_image_prompt(s, o["prompt"], bool(s.get("use_ref") and s.get("style_ref")))
 
     def generate(self, set_id, obj_ids):
@@ -450,8 +498,9 @@ class Api:
         by_name = {o["name"].strip(): o["id"] for o in objs}
         status = core.DATA_DIR / ".multi" / f"{set_id}.status.json"
         fmt = s.get("format") or "image"
-        is_gif = fmt == "gif"
+        want_ext = ".mp4" if fmt == "video" else (".gif" if fmt == "gif" else None)
         base = {"set_name": s["name"], "style": s.get("style", ""), "ratio": s.get("ratio", "16:9"), "format": fmt,
+                "video_model": s.get("video_model") or "veo",
                 "prefix": s.get("prefix", ""),
                 "transparent": bool(s.get("transparent")), "tier": s.get("need", "free"),
                 "suffix": s.get("suffix", ""), "style_ref": ref, "status_path": str(status), "output_dir": str(get_output_dir()),
@@ -459,11 +508,12 @@ class Api:
         prompts = {o["name"].strip(): o["prompt"] for o in objs}
         total = len(names)
         eng.multi = {"set_id": set_id, "waiting": [[set_id, i] for i in by_name.values()], "log": [], "lanes": [], "pct": 0.0}
-        eng.set_status(f"Tạo ảnh bằng {len(accts)} tài khoản Gemini song song…")
+        unit = "clip" if fmt == "video" else "ảnh"
+        eng.set_status(f"Tạo {unit} bằng {len(accts)} tài khoản song song…")
 
         def run_round(todo, round_no):
             spec = dict(base, objects=[{"name": n, "prompt": prompts[n]} for n in todo])
-            runner = multi.MultiRunner(spec, accts, on_update=lambda d: self._multi_update(set_id, by_name, names, d, round_no, is_gif=is_gif))
+            runner = multi.MultiRunner(spec, accts, on_update=lambda d: self._multi_update(set_id, by_name, names, d, round_no, want_ext=want_ext))
 
             def spawn(lane, spec_path):
                 if lane.id == "main":            # tài khoản chính = chính cửa sổ Gemini của giao diện này: chạy ngay trong Engine hiện có
@@ -477,7 +527,7 @@ class Api:
         def missing_names():
             cur = store.get_set(set_id) or {"objects": []}
             have = {o["name"].strip() for o in cur["objects"]
-                    if any(Path(f).is_file() and (not is_gif or Path(f).suffix.lower() == ".gif") for f in o.get("files", []))}
+                    if any(Path(f).is_file() and (want_ext is None or Path(f).suffix.lower() == want_ext) for f in o.get("files", []))}
             return [n for n in names if n not in have]
 
         def work():
@@ -514,8 +564,8 @@ class Api:
         threading.Thread(target=work, daemon=True, name="multi-run").start()
         return {"ok": True, "error": ""}
 
-    def _multi_update(self, set_id, by_name, names, data, round_no=1, is_gif=False):
-        """Mỗi ~1s từ MultiRunner: nạp ảnh mới vào Set của giao diện, cập nhật thanh trạng thái + danh sách 'đang chờ'."""
+    def _multi_update(self, set_id, by_name, names, data, round_no=1, want_ext=None):
+        """Mỗi ~1s từ MultiRunner: nạp ảnh/clip mới vào Set của giao diện, cập nhật thanh trạng thái + danh sách 'đang chờ'."""
         eng, store = self._engine, self._store
         added = False
         s = store.get_set(set_id)
@@ -532,12 +582,13 @@ class Api:
         tot = max(1, len(names))
         now = {o["name"].strip(): o for o in (store.get_set(set_id) or {"objects": []})["objects"]}
         done_all = sum(1 for n in names if n in now and any(
-            Path(f).is_file() and (not is_gif or Path(f).suffix.lower() == ".gif") for f in now[n].get("files", [])))
+            Path(f).is_file() and (want_ext is None or Path(f).suffix.lower() == want_ext) for f in now[n].get("files", [])))
         if eng.multi is not None:
             eng.multi["log"] = data.get("log", [])
             eng.multi["lanes"] = data.get("lanes", [])
             eng.multi["pct"] = round(100.0 * done_all / tot, 1)
-        eng.set_progress(f"{done_all}/{tot} ảnh · {len(data.get('lanes', []))} luồng" + (f" · vòng {round_no}" if round_no > 1 else ""))
+        unit = "clip" if want_ext == ".mp4" else "ảnh"
+        eng.set_progress(f"{done_all}/{tot} {unit} · {len(data.get('lanes', []))} luồng" + (f" · vòng {round_no}" if round_no > 1 else ""))
         eng.set_status(data.get("message", ""))
 
     # ----------------------------------------------------- tài khoản Gemini (nhiều luồng)
@@ -580,6 +631,56 @@ class Api:
             return {"ok": True, "how": "main"}
         subprocess.Popen(multi.login_command(acc_id), cwd=str(core.APP_DIR), close_fds=True)
         return {"ok": True, "how": "window"}
+
+    def accounts_check_flow_credits(self, acc_ids=None):
+        """Kiểm tra ngầm số dư tín dụng Google Flow cho các tài khoản (mỗi hồ sơ phụ chạy tiến trình ẩn riêng)."""
+        import concurrent.futures
+        import accounts
+        import multi
+
+        if self._checking_credits:
+            return {"ok": False, "error": "Đang kiểm tra tín dụng Flow rồi — vui lòng chờ xong."}
+        if self._multi_run is not None or (self._engine and self._engine.busy):
+            return {"ok": False, "error": "Đang tạo ảnh/clip — chờ xong rồi hãy kiểm tra credit Flow."}
+
+        targets = [a for a in accounts.load() if (not acc_ids or a["id"] in acc_ids) and accounts.storage_dir(a["id"]).is_dir()]
+        if not targets:
+            return {"ok": False, "error": "Chưa có tài khoản nào có phiên đăng nhập."}
+
+        self._checking_credits = True
+
+        def probe_sub(aid):
+            try:
+                subprocess.run(
+                    multi.flow_credits_command(aid),
+                    cwd=str(core.APP_DIR),
+                    capture_output=True,
+                    timeout=50,
+                    creationflags=core.NO_WINDOW,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        def work():
+            try:
+                others = [a["id"] for a in targets if a["id"] != accounts.MAIN_ID]
+                has_main = any(a["id"] == accounts.MAIN_ID for a in targets)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                    futs = [ex.submit(probe_sub, aid) for aid in others]
+                    if has_main and self._engine:
+                        try:
+                            self._engine.check_flow_credits()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    for fut in futs:
+                        fut.result()
+                if self._engine:
+                    self._engine.emit("toast", "Đã kiểm tra tín dụng Flow", f"Đã cập nhật {len(targets)} tài khoản.")
+            finally:
+                self._checking_credits = False
+
+        threading.Thread(target=work, daemon=True, name="flow-credits").start()
+        return {"ok": True, "count": len(targets)}
 
     def resume(self):
         if self._engine:
@@ -707,6 +808,49 @@ def _login_mode():
     webview.start(watch, private_mode=False, storage_path=str(core.STORAGE_DIR), gui="edgechromium")
 
 
+def _flow_credits_mode():
+    """`main.py --flow-credits [--profile x]`: mở ẩn flow.google.com, đọc số dư tín dụng + gói, lưu flow_credit.json rồi thoát."""
+    import accounts
+    from flow_driver import FLOW_URL, FlowDriver
+
+    if not core.STORAGE_DIR.is_dir():
+        print(json.dumps({"ok": False, "error": "NO_SESSION"}, ensure_ascii=False))
+        os._exit(1)
+
+    os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
+        os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "") + " --mute-audio"
+    ).strip()
+    title = f"Gemini (nền){core.PROFILE_TAG} - Flow Credit"
+    win = webview.create_window(title, url=FLOW_URL, width=1280, height=900, x=-16000, y=-16000, hidden=True)
+
+    def probe():
+        info = {"ok": False, "error": "UNKNOWN"}
+        try:
+            core.stealth_start(timeout=12.0)
+            time.sleep(2.0)
+            drv = FlowDriver(win)
+            rd = drv.wait_ready(timeout=28.0)
+            if rd.get("ok"):
+                accounts.write_login_state(True)
+                info = drv.check_credits(ensure_open=False)
+                if info.get("ok"):
+                    accounts.write_flow_credit(info)
+            else:
+                if rd.get("error") == "NOT_LOGGED_IN":
+                    accounts.write_login_state(False)
+                info = rd
+        except Exception as exc:  # noqa: BLE001
+            info = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            try:
+                print(json.dumps(info, ensure_ascii=False), flush=True)
+            except Exception:  # noqa: BLE001
+                pass
+            os._exit(0 if info.get("ok") else 1)
+
+    webview.start(probe, private_mode=False, storage_path=str(core.STORAGE_DIR), gui="edgechromium")
+
+
 def _multi_mode():
     """`main.py --batch spec.json` mà spec có từ 2 tài khoản trở lên → tiến trình ĐIỀU PHỐI (không cửa sổ): xem multi.py."""
     import multi
@@ -739,6 +883,8 @@ def main():
     if "--portal-agent" in sys.argv:
         import portal_agent
         os._exit(portal_agent.main() or 0)
+    if "--flow-credits" in sys.argv:
+        return _flow_credits_mode()
     if "--login" in sys.argv:
         return _login_mode()
     if _is_multi_spec():

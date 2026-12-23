@@ -38,7 +38,11 @@ def required_tier(spec: dict) -> str:
     if spec.get("format") == "gif" or spec.get("transparent"):
         return "pro"
     t = str(spec.get("tier") or spec.get("need") or "").lower()
-    return t if t in TIERS else "free"
+    if t in TIERS:
+        return t
+    if spec.get("format") == "video":
+        return "pro"
+    return "free"
 
 
 def eligible(accts: list, need: str) -> list:
@@ -182,11 +186,57 @@ def write_login_state(logged_in: bool):
         pass
 
 
+def flow_credit(acc_id: str):
+    """{"credits": int|None, "plan": str, "reset": str, "email": str, "ts": giây} lần kiểm tra Flow gần nhất, hoặc None."""
+    try:
+        d = json.loads((data_dir(acc_id) / "flow_credit.json").read_text(encoding="utf-8"))
+        return {
+            "credits": d.get("credits"),
+            "plan": str(d.get("plan") or ""),
+            "reset": str(d.get("reset") or ""),
+            "email": str(d.get("email") or ""),
+            "ts": float(d.get("ts", 0)),
+        }
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def write_flow_credit(info: dict, acc_id: str = None):
+    """Ghi thông tin tín dụng Google Flow cho hồ sơ chỉ định (mặc định hồ sơ của tiến trình này)."""
+    if acc_id is not None:
+        target = data_dir(acc_id)
+    else:
+        from core_gemini import DATA_DIR
+        target = DATA_DIR
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "credits": info.get("credits"),
+            "plan": str(info.get("plan") or ""),
+            "reset": str(info.get("reset") or ""),
+            "email": str(info.get("email") or ""),
+            "ts": float(info.get("checked_at") or info.get("ts") or time.time()),
+        }
+        (target / "flow_credit.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def summary() -> list:
-    """Cho giao diện: tài khoản + trạng thái đăng nhập + đã có phiên lưu trên đĩa chưa."""
+    """Cho giao diện: tài khoản + trạng thái đăng nhập + tín dụng Flow + đã có phiên lưu trên đĩa chưa."""
     out = []
     for a in load():
         st = login_state(a["id"])
-        out.append(dict(a, profile=profile_of(a["id"]), logged_in=None if st is None else st["logged_in"],
-                        checked_at=None if st is None else st["ts"], has_session=storage_dir(a["id"]).is_dir()))
+        fc = flow_credit(a["id"])
+        out.append(dict(
+            a,
+            profile=profile_of(a["id"]),
+            logged_in=None if st is None else st["logged_in"],
+            checked_at=None if st is None else st["ts"],
+            has_session=storage_dir(a["id"]).is_dir(),
+            flow_credits=None if fc is None else fc["credits"],
+            flow_plan=None if fc is None else fc["plan"],
+            flow_reset=None if fc is None else fc["reset"],
+            flow_checked_at=None if fc is None else fc["ts"],
+        ))
     return out

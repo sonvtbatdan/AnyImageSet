@@ -81,6 +81,13 @@ def login_command(acc_id: str) -> list:
     return cmd + ["--login"] + (["--profile", prof] if prof else [])
 
 
+def flow_credits_command(acc_id: str) -> list:
+    """Lệnh chạy ẩn kiểm tra tín dụng Google Flow của một tài khoản (main.py --flow-credits [--profile id])."""
+    prof = ACC.profile_of(acc_id)
+    cmd = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, str(MAIN_PY)]
+    return cmd + ["--flow-credits"] + (["--profile", prof] if prof else [])
+
+
 class Lane:
     def __init__(self, acct: dict):
         self.acct = acct
@@ -320,7 +327,8 @@ class MultiRunner:
         for n in self.names:
             if n in redo:
                 continue
-            ext = r"gif" if self.spec.get("format") == "gif" else r"(png|jpe?g|webp)"   # format gif: ảnh tĩnh trung gian không tính là xong
+            fmt = self.spec.get("format")
+            ext = r"mp4" if fmt == "video" else (r"gif" if fmt == "gif" else r"(png|jpe?g|webp)")   # format gif/video: không tính ảnh tĩnh trung gian là xong
             pat = re.compile(re.escape(safe_name(n)) + r"_\d{8}_\d{6}.*\." + ext + "$", re.I)
             fs = [f for f in set_dir.iterdir() if f.is_file() and pat.match(f.name)]
             if fs:
@@ -478,9 +486,10 @@ class LocalProc:
         s = self.store.get_set(self.set_id) or {"objects": []}
         for o in s["objects"]:
             if o["name"].strip() == name:
+                want_ext = ".mp4" if self.fmt == "video" else (".gif" if self.fmt == "gif" else None)
                 new = [f for f in o.get("files", [])
                        if Path(f).is_file() and Path(f).stat().st_mtime >= since - 0.05
-                       and (self.fmt != "gif" or Path(f).suffix.lower() == ".gif")]
+                       and (want_ext is None or Path(f).suffix.lower() == want_ext)]
                 return max(new, key=lambda f: Path(f).stat().st_mtime) if new else None
         return None
 

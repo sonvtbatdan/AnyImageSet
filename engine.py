@@ -39,7 +39,10 @@ MAIN_WINDOW_TITLE = "AnyImageSet" + core.PROFILE_TAG
 
 GIF_TRIES = 3                # số lần thử tạo GIF (chat mới mỗi lần) khi Gemini trả chữ thay vì GIF
 GIF_TIMEOUT_S = 360          # GIF (Gemini Omni) đo thật ~35s; chừa rộng cho lúc Gemini chậm
-FORMATS = ("image", "gif")   # set["format"]: "image" (mặc định, PNG) | "gif" (ảnh động ~3s của Gemini Omni)
+VIDEO_TIMEOUT_S = 420        # Video Veo/Flow: đo thật ~55-90s; chừa rộng cho lúc hàng đợi đông
+VIDEO_DOWNLOAD_WAIT = 45
+MEDIA_VIDEO = "video"
+FORMATS = ("image", "gif", "video")   # set["format"]: "image" (PNG) | "gif" (GIF ~3s) | "video" (MP4 qua Google Flow/Veo)
 
 
 def set_format(set_data) -> str:
@@ -160,6 +163,19 @@ def build_image_prompt(set_data: dict, obj_prompt: str, has_ref: bool, subjects=
     return "\n".join(parts)
 
 
+def build_video_prompt(set_data: dict, obj_prompt: str) -> str:
+    """Prompt gửi Google Flow (Veo 3.1 - Lite / Omni 1.2 Flash). Tỉ lệ khung hình chọn qua nút trên giao diện Flow nên không chèn vào chữ."""
+    if set_data.get("raw"):
+        return obj_prompt.strip()
+    subject = " ".join(p for p in (set_data.get("prefix", "").strip(),
+                                   obj_prompt.strip(),
+                                   set_data.get("suffix", "").strip()) if p)
+    style = (set_data.get("style") or "").strip()
+    if style and subject:
+        return f"{subject}. Visual style: {style}"
+    return subject or style
+
+
 class Job:
     def __init__(self, set_data, obj, ref_image=None, subjects=None):
         self.set_id = set_data["id"]
@@ -169,8 +185,9 @@ class Job:
         self.prompt = obj["prompt"]
         # Đóng băng lúc xếp việc: đổi style giữa chừng không ảnh hưởng việc đã xếp.
         self.set_snapshot = {k: set_data.get(k, "") for k in
-                             ("id", "name", "style", "ratio", "prefix", "suffix", "format", "raw", "transparent")}
-        self.media = MEDIA_GIF if set_format(set_data) == "gif" else MEDIA_IMAGE
+                             ("id", "name", "style", "ratio", "prefix", "suffix", "format", "video_model", "raw", "transparent")}
+        fmt = set_format(set_data)
+        self.media = MEDIA_VIDEO if fmt == "video" else (MEDIA_GIF if fmt == "gif" else MEDIA_IMAGE)
         self.ref_image = ref_image
         self.subjects = subjects or []     # [{'label','kind','desc','images':[PIL]}] — ảnh nhân vật/bối cảnh (chỉ chế độ batch)
 
@@ -186,6 +203,8 @@ class Engine:
         self.store = store
         self.window = gemini_window
         self.driver = driver_cls(gemini_window, log=self.set_status)
+        self.flow_driver = None            # khởi tạo lười khi chạy job format="video" hoặc kiểm tra credit Flow
+        self._on_flow = False
         self.job_queue = queue.Queue()
         self.cancel_flag = threading.Event()
         self.resume_event = threading.Event()
@@ -499,11 +518,41 @@ class Engine:
             self.set_progress(f"Nghỉ {int(left) + 1}s trước prompt kế tiếp…")
             time.sleep(min(0.5, left))
 
+    def _flow_driver(self):
+        if self.flow_driver is None:
+            from flow_driver import FlowDriver
+            self.flow_driver = FlowDriver(self.window, log=self.set_status)
+        return self.flow_driver
+
+    def check_flow_credits(self) -> dict:
+        """Kiểm tra tín dụng Google Flow của hồ sơ hiện tại và lưu vào flow_credit.json."""
+        drv = self._flow_driver()
+        self._on_flow = True
+        info = drv.check_credits(ensure_open=True)
+        if info.get("ok"):
+            try:
+                import accounts
+                accounts.write_flow_credit(info)
+            except Exception:  # noqa: BLE001
+                pass
+        return info
+
+    def _ensure_gemini_page(self):
+        if getattr(self, "_on_flow", False):
+            self._on_flow = False
+            try:
+                self.driver.reload_page()
+                time.sleep(2.0)
+                self.driver.wait_ready(timeout=40)
+            except Exception:  # noqa: BLE001
+                pass
+
     def _ask_text(self, prompt, prefer_flash=False, images=None, **kwargs):
         """Hỏi chữ trong chat mới. prefer_flash: chọn mô hình Flash (không có thì Flash Lite) trước khi hỏi; kết quả chọn ở self.model_info
         (không chọn được thì vẫn hỏi bằng mô hình mặc định của tài khoản).
         images: danh sách đường dẫn ảnh ĐÍNH KÈM vào câu hỏi (dán vào ô soạn thảo trước khi gửi) — Gemini nhìn ảnh rồi trả lời chữ. Đính không
         được thì DỪNG (trả lỗi), không hỏi thiếu ảnh: câu trả lời sẽ sai mà không ai biết."""
+        self._ensure_gemini_page()
         self.driver.new_chat()
         if prefer_flash:
             try:
@@ -533,6 +582,7 @@ class Engine:
         không âm thầm vẽ thiếu ảnh mẫu: mất đồng bộ style là lỗi khó thấy nhất.
         `extra_images` (ảnh nhân vật/bối cảnh) được dán SAU ảnh style, đúng thứ tự mà prompt đã đánh số."""
         self._pace()
+        self._ensure_gemini_page()
         try:
             chat = self.driver.new_chat()
             if not chat.get("ok"):
@@ -595,6 +645,8 @@ class Engine:
             return
         if isinstance(job, splitter.SplitJob):
             return splitter.run(self, job)
+        if job.media == MEDIA_VIDEO:
+            return self._run_video_job(job)
         label = job.label()
         if self._refused.get(job.prompt, 0) >= MAX_REFUSALS:
             self._report_error(f"{label}: prompt đã bị chặn {MAX_REFUSALS} lần (giống tác phẩm có bản quyền), "
@@ -679,6 +731,104 @@ class Engine:
             self.rev += 1
         self.set_status(f"Xong: {label}")
         self.set_progress("")
+
+    def _run_video_job(self, job: Job):
+        """Tạo clip video .mp4 bằng Google Flow (Veo 3.1 - Lite / Omni 1.2 Flash), tải qua DownloadManager."""
+        from flow_driver import is_flow_quota
+
+        label = job.label()
+        if self._refused.get(job.prompt, 0) >= MAX_REFUSALS:
+            self._report_error(f"{label}: prompt đã bị chặn {MAX_REFUSALS} lần, không gửi nữa. Hãy sửa mô tả.", "REFUSED")
+            return
+
+        self._pace()
+        video_prompt = build_video_prompt(job.set_snapshot, job.prompt)
+        model = job.set_snapshot.get("video_model") or "veo"
+        ratio = job.set_snapshot.get("ratio") or "16:9"
+
+        given = self.provided_stills.get(job.name)
+        imgs = []
+        if given and Path(given).is_file():
+            imgs = [Path(given)]
+        else:
+            if job.ref_image is not None:
+                imgs.append(job.ref_image)
+            imgs.extend(job.subject_images())
+        mode = "ingredients" if len(imgs) >= 2 else "frames"
+
+        drv = self._flow_driver()
+        self._on_flow = True
+        self.set_progress(f"Đang tạo clip Flow ({model}): {label}")
+        try:
+            res = drv.ask_video(
+                video_prompt,
+                model=model,
+                ratio=ratio,
+                mode=mode,
+                images=imgs or None,
+                timeout=VIDEO_TIMEOUT_S,
+                cancel=self.cancel_flag.is_set,
+                on_progress=lambda p: self.set_progress(f"{p} · {label}"),
+            )
+        finally:
+            self._last_image_call = time.monotonic()
+
+        if not res.get("ok"):
+            err = res.get("error") or "FLOW_ERROR"
+            detail = (res.get("text") or "").strip()
+            if err == "FLOW_QUOTA" or is_flow_quota(detail):
+                with self._lock:
+                    self.job_queue.put(job)
+                    self._queued_keys.insert(0, (job.set_id, job.obj_id))
+                self._on_quota_exhausted(detail or "Google Flow báo đã hết tín dụng tạo video.")
+                return
+            if err == "FLOW_FAILED":
+                self._refused[job.prompt] = self._refused.get(job.prompt, 0) + 1
+            msg = f"{label}: tạo clip Flow lỗi ({err})"
+            if detail:
+                msg += f" — {detail[:180]}"
+            self._report_error(msg, err)
+            return
+
+        out_dir = self._out_dir(job)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        base = f"{safe_name(job.name)}_{stamp}"
+
+        self.set_progress(f"Đang tải clip .mp4: {label}")
+        downloaded, click = self._fetch_flow_video(job, drv, out_dir, base)
+        path = Path(downloaded) if downloaded else None
+        if not path or not path.exists():
+            self._log_download_failure(job, click)
+            why = click.get("error") if not click.get("ok") else f"đã bấm tải {DOWNLOAD_TRIES} lần nhưng file .mp4 không về"
+            self._report_error(f"{label}: Flow đã tạo clip nhưng không tải được .mp4 ({why}).", "NO_DOWNLOAD_BUTTON_VIDEO")
+            return
+
+        self._log_prompt(out_dir, job, path, video_prompt, res.get("project_url", ""))
+        self.store.add_file(job.set_id, job.obj_id, path)
+        self.rev += 1
+        self.set_status(f"Xong clip: {label}")
+        self.set_progress("")
+
+    def _fetch_flow_video(self, job, drv, out_dir: Path, base: str):
+        click = {}
+        for attempt in range(1, DOWNLOAD_TRIES + 1):
+            if self.cancel_flag.is_set():
+                return None, click
+            DOWNLOADS.expect(out_dir, base + ".mp4")
+            click = drv.click_download(resolution="720p")
+            if not click.get("ok"):
+                if attempt < DOWNLOAD_TRIES:
+                    time.sleep(2.5)
+                    continue
+                return None, click
+            got = DOWNLOADS.wait(timeout=VIDEO_DOWNLOAD_WAIT)
+            if got:
+                return got, click
+            if attempt < DOWNLOAD_TRIES:
+                self.set_progress(f"Tải clip lần {attempt + 1}/{DOWNLOAD_TRIES}: {job.name}")
+                time.sleep(3)
+        return None, click
 
     def _out_dir(self, job):
         return get_output_dir() / safe_name(job.set_name)
@@ -777,6 +927,7 @@ class Engine:
     def _ask_gif(self, still_path, prompt):
         """Chat MỚI -> chọn "+" > Tạo hình ảnh > Định dạng > GIF -> dán ảnh tĩnh SẠCH (đã khử watermark) -> gửi prompt -> chờ GIF."""
         self._pace()
+        self._ensure_gemini_page()
         try:
             chat = self.driver.new_chat()
             if not chat.get("ok"):
